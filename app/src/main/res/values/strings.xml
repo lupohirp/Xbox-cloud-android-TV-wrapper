@@ -4,8 +4,8 @@
     <string name="press_back_again_to_exit">Premi di nuovo Indietro per uscire</string>
     <string name="stream_resolution_toast">Stream: %1$dx%2$d (Auto: %3$s)</string>
     <string name="sharpness_toast">Filtro video: %1$s</string>
-    <string name="sharpness_off">Nativo 60fps (Senza Filtro)</string>
-    <string name="sharpness_low">WebGL Nitido 30fps (Via di mezzo)</string>
-    <string name="sharpness_medium">WebGL Nitido 45fps (Bilanciato)</string>
-    <string name="sharpness_high">WebGL Nitido 60fps (Max)</string>
+    <string name="sharpness_off">Nativo 60fps (1080p-HQ Puro)</string>
+    <string name="sharpness_low">WebGL2 CAS 60fps (Better xCloud)</string>
+    <string name="sharpness_medium">WebGL2 CAS 45fps (Bilanciato)</string>
+    <string name="sharpness_high">WebGL2 CAS 30fps (Fluido)</string>
 </resources>

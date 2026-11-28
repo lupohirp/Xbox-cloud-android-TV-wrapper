@@ -42,8 +42,9 @@ import java.util.Locale
 /**
  * Fullscreen Android TV WebView wrapper for Xbox Cloud Gaming (`https://play.xbox.com`)
  * with native Gamepad API focus/input handling, Windows Desktop Client Hints,
- * WebRTC SDP H.264 High Profile + 20 Mbps bitrate patching, 1080p stream capping,
- * and a WebGL 5-tap mediump sharpening renderer with 30/45/60fps frame pacing.
+ * Better xCloud-style `tizen` 1080p-HQ session unlocking, WebRTC SDP H.264 High Profile
+ * + 20 Mbps bitrate patching, and a WebGL2 AMD FidelityFX CAS renderer (desynchronized,
+ * antialias: false, 1x1 pixel video trick on Android TV).
  */
 class MainActivity : AppCompatActivity() {
 
@@ -533,6 +534,71 @@ class MainActivity : AppCompatActivity() {
                     overrideProps(Navigator.prototype, navProps);
                 }
 
+                function installFetch1080pHqHook() {
+                    if (typeof window.fetch !== 'function') return;
+                    var nativeFetch = window.fetch.bind(window);
+
+                    function generateMsDeviceInfo() {
+                        return {
+                            appInfo: {
+                                env: {
+                                    clientAppId: window.location.host,
+                                    clientAppType: 'browser',
+                                    clientAppVersion: '26.1.97',
+                                    clientSdkVersion: '10.3.7',
+                                    httpEnvironment: 'prod',
+                                    sdkInstallId: ''
+                                }
+                            },
+                            dev: {
+                                os: { name: 'tizen', ver: '22631.2715', platform: 'desktop' },
+                                hw: { make: 'Microsoft', model: 'unknown', sdktype: 'web' },
+                                browser: { browserName: 'chrome', browserVersion: '131.0.0.0' },
+                                displayInfo: {
+                                    dimensions: { widthInPixels: 4096, heightInPixels: 2160 },
+                                    pixelDensity: { dpiX: 1, dpiY: 1 }
+                                }
+                            }
+                        };
+                    }
+
+                    window.fetch = async function(input, init) {
+                        try {
+                            var reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                            if (reqUrl) {
+                                var pathname = new URL(reqUrl, window.location.origin).pathname;
+                                if (pathname.endsWith('/sessions/cloud/play') || pathname.endsWith('/sessions/home/play')) {
+                                    var req = input instanceof Request ? input : new Request(reqUrl, init);
+                                    var clone = req.clone();
+                                    var headers = {};
+                                    clone.headers.forEach(function(val, key) {
+                                        headers[key] = val;
+                                    });
+                                    headers['x-ms-device-info'] = JSON.stringify(generateMsDeviceInfo());
+                                    var bodyText = await clone.text();
+                                    if (bodyText) {
+                                        try {
+                                            var bodyObj = JSON.parse(bodyText);
+                                            if (bodyObj && bodyObj.settings) {
+                                                bodyObj.settings.osName = 'tizen';
+                                            }
+                                            bodyText = JSON.stringify(bodyObj);
+                                        } catch (e) {}
+                                    }
+                                    var reqOpts = { headers: headers };
+                                    if (req.method === 'POST' && bodyText) {
+                                        reqOpts.body = bodyText;
+                                    }
+                                    return nativeFetch(new Request(req, reqOpts));
+                                }
+                            }
+                        } catch (err) {}
+                        return nativeFetch(input, init);
+                    };
+                }
+
+                installFetch1080pHqHook();
+
                 function installWebRtcQualityHooks() {
                     function codecScore(c) {
                         if (!c || !c.mimeType) return 3;
@@ -734,62 +800,87 @@ class MainActivity : AppCompatActivity() {
 
                 var STYLE_ID = 'xbox-tv-1080p-style';
                 var CANVAS_ID = 'xbox-tv-webgl-canvas';
+                var PIXEL_CLASS = 'xbox-tv-pixel';
                 var lastReportedRes = '';
                 var syncTimer = null;
 
                 var glCanvas = null;
                 var glCtx = null;
-                var glProgram = null;
-                var glTex = null;
                 var glUniforms = null;
                 var glFailed = false;
                 var renderToken = 0;
                 var lastDrawTime = 0;
+                var lastAppliedLevel = -1;
+                var lastCanvasW = 0;
+                var lastCanvasH = 0;
 
                 function getPreset(level) {
-                    if (level === 1) return { active: true, minIntervalMs: 32, sharp: 0.45, contrast: 1.05 };
-                    if (level === 2) return { active: true, minIntervalMs: 21, sharp: 0.42, contrast: 1.04 };
-                    if (level === 3) return { active: true, minIntervalMs: 0,  sharp: 0.38, contrast: 1.04 };
-                    return { active: false, minIntervalMs: 0, sharp: 0.0, contrast: 1.0 };
+                    if (level === 1) return { active: true, minIntervalMs: 0,  sharp: 2.0, contrast: 1.03, saturation: 1.05 };
+                    if (level === 2) return { active: true, minIntervalMs: 21, sharp: 2.0, contrast: 1.03, saturation: 1.05 };
+                    if (level === 3) return { active: true, minIntervalMs: 32, sharp: 2.0, contrast: 1.03, saturation: 1.05 };
+                    return { active: false, minIntervalMs: 0, sharp: 0.0, contrast: 1.0, saturation: 1.0 };
                 }
 
-                function initWebGl(canvas) {
+                function initWebGl2(canvas) {
                     if (glCtx && !glCtx.isContextLost()) return true;
                     var opts = {
-                        alpha: false,
                         antialias: false,
+                        alpha: false,
                         depth: false,
-                        stencil: false,
+                        desynchronized: true,
                         preserveDrawingBuffer: false,
+                        stencil: false,
                         powerPreference: 'high-performance'
                     };
-                    var gl = canvas.getContext('webgl', opts) || canvas.getContext('experimental-webgl', opts);
+                    var gl = canvas.getContext('webgl2', opts);
                     if (!gl) return false;
 
                     var vsSrc =
-                        'attribute vec2 a_pos;' +
-                        'varying vec2 v_uv;' +
-                        'void main() {' +
-                        '  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);' +
-                        '  gl_Position = vec4(a_pos, 0.0, 1.0);' +
+                        '#version 300 es\n' +
+                        'void main() {\n' +
+                        '    vec2 pos = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n' +
+                        '    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);\n' +
                         '}';
+
+                    // AMD FidelityFX CAS (fast 5-tap mode) ported from Better xCloud WebGL2Player
                     var fsSrc =
-                        'precision mediump float;' +
-                        'uniform sampler2D u_tex;' +
-                        'uniform vec2 u_step;' +
-                        'uniform float u_sharp;' +
-                        'uniform float u_contrast;' +
-                        'varying vec2 v_uv;' +
-                        'void main() {' +
-                        '  vec3 c = texture2D(u_tex, v_uv).rgb;' +
-                        '  vec3 n = texture2D(u_tex, v_uv + vec2(0.0, -u_step.y)).rgb;' +
-                        '  vec3 s = texture2D(u_tex, v_uv + vec2(0.0,  u_step.y)).rgb;' +
-                        '  vec3 e = texture2D(u_tex, v_uv + vec2( u_step.x, 0.0)).rgb;' +
-                        '  vec3 w = texture2D(u_tex, v_uv + vec2(-u_step.x, 0.0)).rgb;' +
-                        '  vec3 blur = (n + s + e + w) * 0.25;' +
-                        '  vec3 res = c + (c - blur) * u_sharp;' +
-                        '  res = (res - 0.5) * u_contrast + 0.5;' +
-                        '  gl_FragColor = vec4(clamp(res, 0.0, 1.0), 1.0);' +
+                        '#version 300 es\n' +
+                        'precision mediump float;\n' +
+                        'precision mediump sampler2D;\n' +
+                        'uniform sampler2D data;\n' +
+                        'uniform vec2 iResolution;\n' +
+                        'uniform vec2 texelSize;\n' +
+                        'uniform float sharpenFactor;\n' +
+                        'uniform float contrast;\n' +
+                        'uniform float saturation;\n' +
+                        'const float CAS_CONTRAST_PEAK = 0.8 * -3.0 + 8.0;\n' +
+                        'const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);\n' +
+                        'out vec4 fragColor;\n' +
+                        'vec3 clarityBoost(sampler2D tex, vec2 coord, vec3 e) {\n' +
+                        '    vec3 b = texture(tex, coord + texelSize * vec2(0.0, 1.0)).rgb;\n' +
+                        '    vec3 d = texture(tex, coord + texelSize * vec2(-1.0, 0.0)).rgb;\n' +
+                        '    vec3 f = texture(tex, coord + texelSize * vec2(1.0, 0.0)).rgb;\n' +
+                        '    vec3 h = texture(tex, coord + texelSize * vec2(0.0, -1.0)).rgb;\n' +
+                        '    vec3 minRgb = min(min(min(d, e), min(f, b)), h);\n' +
+                        '    vec3 maxRgb = max(max(max(d, e), max(f, b)), h);\n' +
+                        '    vec3 reciprocalMaxRgb = 1.0 / max(maxRgb, 1e-4);\n' +
+                        '    vec3 amplifyRgb = clamp(min(minRgb, 1.0 - maxRgb) * reciprocalMaxRgb, 0.0, 1.0);\n' +
+                        '    amplifyRgb = inversesqrt(max(amplifyRgb, 1e-4));\n' +
+                        '    vec3 weightRgb = -(1.0 / (amplifyRgb * CAS_CONTRAST_PEAK));\n' +
+                        '    vec3 reciprocalWeightRgb = 1.0 / (4.0 * weightRgb + 1.0);\n' +
+                        '    vec3 win = b + d + f + h;\n' +
+                        '    vec3 outColor = clamp((win * weightRgb + e) * reciprocalWeightRgb, 0.0, 1.0);\n' +
+                        '    return mix(e, outColor, sharpenFactor / 2.0);\n' +
+                        '}\n' +
+                        'void main() {\n' +
+                        '    vec2 uv = vec2(gl_FragCoord.x, iResolution.y - gl_FragCoord.y) * texelSize;\n' +
+                        '    vec3 color = texture(data, uv).rgb;\n' +
+                        '    if (sharpenFactor > 0.0) {\n' +
+                        '        color = clarityBoost(data, uv, color);\n' +
+                        '    }\n' +
+                        '    color = mix(vec3(dot(color, LUMA709)), color, saturation);\n' +
+                        '    color = contrast * (color - 0.5) + 0.5;\n' +
+                        '    fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);\n' +
                         '}';
 
                     function compile(type, src) {
@@ -811,17 +902,15 @@ class MainActivity : AppCompatActivity() {
                     gl.attachShader(prog, vs);
                     gl.attachShader(prog, fs);
                     gl.linkProgram(prog);
+                    gl.detachShader(prog, vs);
+                    gl.detachShader(prog, fs);
+                    gl.deleteShader(vs);
+                    gl.deleteShader(fs);
                     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
 
                     gl.useProgram(prog);
 
-                    var buf = gl.createBuffer();
-                    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-                    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-                    var posLoc = gl.getAttribLocation(prog, 'a_pos');
-                    gl.enableVertexAttribArray(posLoc);
-                    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
-
+                    gl.activeTexture(gl.TEXTURE0);
                     var tex = gl.createTexture();
                     gl.bindTexture(gl.TEXTURE_2D, tex);
                     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -830,15 +919,18 @@ class MainActivity : AppCompatActivity() {
                     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
                     glCtx = gl;
-                    glProgram = prog;
-                    glTex = tex;
                     glUniforms = {
-                        tex: gl.getUniformLocation(prog, 'u_tex'),
-                        step: gl.getUniformLocation(prog, 'u_step'),
-                        sharp: gl.getUniformLocation(prog, 'u_sharp'),
-                        contrast: gl.getUniformLocation(prog, 'u_contrast')
+                        data: gl.getUniformLocation(prog, 'data'),
+                        iResolution: gl.getUniformLocation(prog, 'iResolution'),
+                        texelSize: gl.getUniformLocation(prog, 'texelSize'),
+                        sharpenFactor: gl.getUniformLocation(prog, 'sharpenFactor'),
+                        contrast: gl.getUniformLocation(prog, 'contrast'),
+                        saturation: gl.getUniformLocation(prog, 'saturation')
                     };
-                    gl.uniform1i(glUniforms.tex, 0);
+                    gl.uniform1i(glUniforms.data, 0);
+                    lastAppliedLevel = -1;
+                    lastCanvasW = 0;
+                    lastCanvasH = 0;
                     return true;
                 }
 
@@ -861,9 +953,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     var videos = document.querySelectorAll('video');
                     for (var i = 0; i < videos.length; i++) {
-                        if (videos[i].style.opacity === '0.001') {
-                            videos[i].style.opacity = '';
-                        }
+                        videos[i].classList.remove(PIXEL_CLASS);
                     }
                 }
 
@@ -880,8 +970,8 @@ class MainActivity : AppCompatActivity() {
                         glCanvas.width = 1920;
                         glCanvas.height = 1080;
                         glCanvas.style.cssText =
-                            'position:absolute;inset:0;width:100%;height:100%;' +
-                            'object-fit:contain;pointer-events:none;z-index:1;display:none;';
+                            'position:absolute;inset:0;margin:auto;width:100%;height:100%;' +
+                            'object-fit:contain;pointer-events:none;display:none;';
                         glCanvas.addEventListener('webglcontextlost', function(e) {
                             e.preventDefault();
                             stopWebGlOverlay();
@@ -891,8 +981,8 @@ class MainActivity : AppCompatActivity() {
                             syncViewportMode();
                         });
                     }
-                    if (glCanvas.parentNode !== parent) {
-                        parent.appendChild(glCanvas);
+                    if (glCanvas.parentNode !== parent || video.nextElementSibling !== glCanvas) {
+                        video.insertAdjacentElement('afterend', glCanvas);
                     }
                     return glCanvas;
                 }
@@ -909,14 +999,14 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     var canvas = ensureWebGlCanvas(video);
-                    if (!canvas || !initWebGl(canvas)) {
+                    if (!canvas || !initWebGl2(canvas)) {
                         glFailed = true;
                         stopWebGlOverlay();
                         return;
                     }
 
                     canvas.style.display = 'block';
-                    video.style.opacity = '0.001';
+                    video.classList.add(PIXEL_CLASS);
 
                     var myToken = ++renderToken;
                     lastDrawTime = 0;
@@ -932,6 +1022,12 @@ class MainActivity : AppCompatActivity() {
                             return;
                         }
 
+                        if (typeof video.requestVideoFrameCallback === 'function') {
+                            video.requestVideoFrameCallback(renderFrame);
+                        } else {
+                            requestAnimationFrame(renderFrame);
+                        }
+
                         var ts = typeof now === 'number' ? now : performance.now();
                         if (video.readyState >= 2 &&
                             !video.paused &&
@@ -941,35 +1037,33 @@ class MainActivity : AppCompatActivity() {
                             try {
                                 var vw = video.videoWidth;
                                 var vh = video.videoHeight;
-                                if (canvas.width !== vw || canvas.height !== vh) {
+                                if (lastCanvasW !== vw || lastCanvasH !== vh) {
                                     canvas.width = vw;
                                     canvas.height = vh;
                                     glCtx.viewport(0, 0, vw, vh);
+                                    glCtx.uniform2f(glUniforms.iResolution, vw, vh);
+                                    glCtx.uniform2f(glUniforms.texelSize, 1.0 / vw, 1.0 / vh);
+                                    lastCanvasW = vw;
+                                    lastCanvasH = vh;
                                 }
-                                glCtx.useProgram(glProgram);
-                                glCtx.uniform2f(glUniforms.step, 1.0 / vw, 1.0 / vh);
-                                glCtx.uniform1f(glUniforms.sharp, activePreset.sharp);
-                                glCtx.uniform1f(glUniforms.contrast, activePreset.contrast);
-                                glCtx.bindTexture(glCtx.TEXTURE_2D, glTex);
-                                glCtx.texImage2D(glCtx.TEXTURE_2D, 0, glCtx.RGBA, glCtx.RGBA, glCtx.UNSIGNED_BYTE, video);
-                                glCtx.drawArrays(glCtx.TRIANGLE_STRIP, 0, 4);
+                                if (lastAppliedLevel !== activeLevel) {
+                                    glCtx.uniform1f(glUniforms.sharpenFactor, activePreset.sharp);
+                                    glCtx.uniform1f(glUniforms.contrast, activePreset.contrast);
+                                    glCtx.uniform1f(glUniforms.saturation, activePreset.saturation);
+                                    lastAppliedLevel = activeLevel;
+                                }
+                                glCtx.texImage2D(glCtx.TEXTURE_2D, 0, glCtx.RGB, glCtx.RGB, glCtx.UNSIGNED_BYTE, video);
+                                glCtx.drawArrays(glCtx.TRIANGLES, 0, 3);
                                 lastDrawTime = ts;
                             } catch (err) {
                                 glFailed = true;
                                 stopWebGlOverlay();
-                                return;
                             }
-                        }
-
-                        if (typeof video.requestVideoFrameCallback === 'function') {
-                            video.requestVideoFrameCallback(function(cbNow) { renderFrame(cbNow); });
-                        } else {
-                            requestAnimationFrame(renderFrame);
                         }
                     }
 
                     if (typeof video.requestVideoFrameCallback === 'function') {
-                        video.requestVideoFrameCallback(function(cbNow) { renderFrame(cbNow); });
+                        video.requestVideoFrameCallback(renderFrame);
                     } else {
                         requestAnimationFrame(renderFrame);
                     }
@@ -1045,7 +1139,12 @@ class MainActivity : AppCompatActivity() {
                     var existingStyle = document.getElementById(STYLE_ID);
                     if (inGame) {
                         var desiredCss =
-                            'video, #' + CANVAS_ID + ' { ' +
+                            'video.' + PIXEL_CLASS + ' { ' +
+                            'width: 1px !important; height: 1px !important; ' +
+                            'opacity: 0 !important; position: absolute !important; ' +
+                            'pointer-events: none !important; ' +
+                            '} ' +
+                            'video:not(.' + PIXEL_CLASS + '), #' + CANVAS_ID + ' { ' +
                             'width: 100vw !important; ' +
                             'height: 100vh !important; ' +
                             'max-width: 100vw !important; ' +
@@ -1217,7 +1316,7 @@ class MainActivity : AppCompatActivity() {
         private const val BRIDGE_NAME = "XboxTvBridge"
 
         private const val PREFS_NAME = "xbox_tv_prefs"
-        private const val KEY_VIDEO_FILTER = "video_filter_v3"
+        private const val KEY_VIDEO_FILTER = "video_filter_v4"
         private const val DEFAULT_VIDEO_FILTER = 1
 
         private const val MIN_MBPS_FOR_1080P = 15
