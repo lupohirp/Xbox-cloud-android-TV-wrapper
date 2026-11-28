@@ -22,6 +22,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -37,14 +38,15 @@ import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.io.ByteArrayInputStream
 import java.util.Locale
 
 /**
  * Fullscreen Android TV WebView wrapper for Xbox Cloud Gaming (`https://play.xbox.com`)
  * with native Gamepad API focus/input handling, Windows Desktop Client Hints,
  * Better xCloud-style `tizen` 1080p-HQ session unlocking, WebRTC SDP H.264 High Profile
- * + 20 Mbps bitrate patching, and a WebGL2 AMD FidelityFX CAS renderer (desynchronized,
- * antialias: false, 1x1 pixel video trick on Android TV).
+ * + 20 Mbps bitrate patching, WebGL2 AMD FidelityFX CAS rendering, and UI performance
+ * optimizations for Smart TVs.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -288,6 +290,24 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val host = request?.url?.host?.lowercase()
+                if (isTelemetryHost(host)) {
+                    return WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        204,
+                        "No Content",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!isDocumentStartScriptRegistered && isXboxOrigin(url)) {
@@ -491,6 +511,14 @@ class MainActivity : AppCompatActivity() {
             (function() {
                 if (window.__xboxTv1080pInjected) return;
                 window.__xboxTv1080pInjected = true;
+
+                // Silence noisy React/xCloud telemetry logs across WebView IPC -> logcat.
+                try {
+                    var noop = function() {};
+                    console.log = noop;
+                    console.info = noop;
+                    console.debug = noop;
+                } catch (e) {}
 
                 try {
                     Object.defineProperty(window, 'devicePixelRatio', {
@@ -799,10 +827,12 @@ class MainActivity : AppCompatActivity() {
                 window.__xboxTvSharpness = $initialSharpness;
 
                 var STYLE_ID = 'xbox-tv-1080p-style';
+                var UI_PERF_STYLE_ID = 'xbox-tv-ui-perf-style';
                 var CANVAS_ID = 'xbox-tv-webgl-canvas';
                 var PIXEL_CLASS = 'xbox-tv-pixel';
                 var lastReportedRes = '';
                 var syncTimer = null;
+                var headObserved = false;
 
                 var glCanvas = null;
                 var glCtx = null;
@@ -1069,6 +1099,28 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                function ensureUiPerfStyle(head) {
+                    if (document.getElementById(UI_PERF_STYLE_ID)) return;
+                    var perfStyle = document.createElement('style');
+                    perfStyle.id = UI_PERF_STYLE_ID;
+                    perfStyle.textContent =
+                        '*, *::before, *::after { ' +
+                        'backdrop-filter: none !important; ' +
+                        '-webkit-backdrop-filter: none !important; ' +
+                        '} ' +
+                        'div[aria-hidden=true][class^=BackgroundImageAbsoluteContainer], ' +
+                        '#headerArea, #uhfSkipToMain, .uhf-footer { ' +
+                        'display: none !important; ' +
+                        '} ' +
+                        'div[class^=GameCard-module__gameTitleInnerWrapper], ' +
+                        'div[class^=ScrollArrows-module], ' +
+                        'div[class^=ContextMenu-module__][class*=Dropdown-module__dropdownWrapper] { ' +
+                        'animation: none !important; ' +
+                        'transition: none !important; ' +
+                        '}';
+                    head.appendChild(perfStyle);
+                }
+
                 function isInGame() {
                     if (window.location.pathname.indexOf('/launch/') !== -1) {
                         return true;
@@ -1076,40 +1128,35 @@ class MainActivity : AppCompatActivity() {
                     return getActiveWebRtcVideo() !== null;
                 }
 
-                function attachVideoListeners() {
-                    var videos = document.querySelectorAll('video');
-                    for (var i = 0; i < videos.length; i++) {
-                        (function(v) {
-                            if (v.__xboxTvTracked) return;
-                            v.__xboxTvTracked = true;
-
-                            function reportResolution() {
-                                if (!isWebRtcVideo(v)) return;
-                                if (v.videoWidth > 0 && v.videoHeight > 0) {
-                                    var res = v.videoWidth + 'x' + v.videoHeight;
-                                    if (res !== lastReportedRes) {
-                                        lastReportedRes = res;
-                                        if (window.$BRIDGE_NAME && window.$BRIDGE_NAME.onStreamInfo) {
-                                            window.$BRIDGE_NAME.onStreamInfo(v.videoWidth, v.videoHeight);
-                                        }
-                                    }
-                                    syncViewportMode();
+                function onMediaEvent(e) {
+                    var v = e && e.target;
+                    if (!v || v.tagName !== 'VIDEO') return;
+                    if (isWebRtcVideo(v)) {
+                        if (v.videoWidth > 0 && v.videoHeight > 0) {
+                            var res = v.videoWidth + 'x' + v.videoHeight;
+                            if (res !== lastReportedRes) {
+                                lastReportedRes = res;
+                                if (window.$BRIDGE_NAME && window.$BRIDGE_NAME.onStreamInfo) {
+                                    window.$BRIDGE_NAME.onStreamInfo(v.videoWidth, v.videoHeight);
                                 }
                             }
-
-                            v.addEventListener('loadedmetadata', reportResolution);
-                            v.addEventListener('resize', reportResolution);
-                            v.addEventListener('playing', reportResolution);
-                            reportResolution();
-                        })(videos[i]);
+                        }
+                        syncViewportMode();
+                    } else if (!v.paused) {
+                        // Pause background promo/splash trailers so menu scrolling stays responsive.
+                        try { v.pause(); } catch (err) {}
                     }
                 }
 
-                function syncViewportMode() {
-                    attachVideoListeners();
+                document.addEventListener('loadedmetadata', onMediaEvent, true);
+                document.addEventListener('playing', onMediaEvent, true);
+                document.addEventListener('resize', onMediaEvent, true);
 
+                function syncViewportMode() {
                     var head = document.head || document.getElementsByTagName('head')[0];
                     if (!head) return;
+
+                    ensureUiPerfStyle(head);
 
                     var cfg = window.__xboxTvConfig || {
                         menuWidth: $TARGET_MENU_VIEWPORT_WIDTH,
@@ -1186,17 +1233,48 @@ class MainActivity : AppCompatActivity() {
 
                 function scheduleSync() {
                     if (syncTimer !== null) return;
-                    var delay = isInGame() ? 500 : 200;
                     syncTimer = setTimeout(function() {
                         syncTimer = null;
                         syncViewportMode();
-                    }, delay);
+                    }, 200);
+                }
+
+                function attachHeadObserver() {
+                    if (headObserved) return;
+                    var head = document.head || document.getElementsByTagName('head')[0];
+                    if (!head || typeof MutationObserver === 'undefined') return;
+                    headObserved = true;
+                    var headObserver = new MutationObserver(scheduleSync);
+                    headObserver.observe(head, {
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        attributeFilter: ['content']
+                    });
+                }
+
+                function initHeadWatcher() {
+                    attachHeadObserver();
+                    if (!headObserved && document.documentElement && typeof MutationObserver !== 'undefined') {
+                        var rootWatcher = new MutationObserver(function() {
+                            if (document.head) {
+                                rootWatcher.disconnect();
+                                syncViewportMode();
+                                attachHeadObserver();
+                            }
+                        });
+                        rootWatcher.observe(document.documentElement, { childList: true, subtree: false });
+                    }
                 }
 
                 syncViewportMode();
+                initHeadWatcher();
 
                 if (document.readyState === 'loading') {
-                    document.addEventListener('DOMContentLoaded', syncViewportMode, { once: true });
+                    document.addEventListener('DOMContentLoaded', function() {
+                        syncViewportMode();
+                        attachHeadObserver();
+                    }, { once: true });
                 }
 
                 if (typeof history !== 'undefined') {
@@ -1214,17 +1292,6 @@ class MainActivity : AppCompatActivity() {
                     };
                 }
                 window.addEventListener('popstate', syncViewportMode);
-
-                var observerTarget = document.documentElement;
-                if (observerTarget && typeof MutationObserver !== 'undefined') {
-                    var observer = new MutationObserver(scheduleSync);
-                    observer.observe(observerTarget, {
-                        childList: true,
-                        subtree: true,
-                        attributes: true,
-                        attributeFilter: ['content']
-                    });
-                }
             })();
         """.trimIndent()
     }
@@ -1280,6 +1347,13 @@ class MainActivity : AppCompatActivity() {
             (host == "xbox.com" || host.endsWith(".xbox.com"))
     }
 
+    private fun isTelemetryHost(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        return TELEMETRY_HOST_SUFFIXES.any { suffix ->
+            host == suffix || host.endsWith(".$suffix")
+        }
+    }
+
     private data class StreamProfile(
         val width: Int,
         val height: Int,
@@ -1323,5 +1397,14 @@ class MainActivity : AppCompatActivity() {
 
         private val PROFILE_1080P = StreamProfile(1920, 1080, "1080p")
         private val PROFILE_720P = StreamProfile(1280, 720, "720p")
+
+        private val TELEMETRY_HOST_SUFFIXES = setOf(
+            "browser.events.data.microsoft.com",
+            "vortex.data.microsoft.com",
+            "dc.services.visualstudio.com",
+            "clarity.ms",
+            "c.bing.com",
+            "c.msn.com"
+        )
     }
 }
