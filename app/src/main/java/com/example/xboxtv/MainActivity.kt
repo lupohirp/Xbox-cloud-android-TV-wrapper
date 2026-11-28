@@ -41,8 +41,9 @@ import java.util.Locale
 
 /**
  * Fullscreen Android TV WebView wrapper for Xbox Cloud Gaming (`https://play.xbox.com`)
- * with native Gamepad API focus/input handling, Windows Desktop Client Hints, and
- * auto-selected stream resolution (720p/1080p/1440p) applied dynamically in-game.
+ * with native Gamepad API focus/input handling, Windows Desktop Client Hints,
+ * auto-selected stream resolution (720p/1080p/1440p), and an in-game Clarity Boost
+ * SVG sharpening filter toggleable from the TV remote.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -51,6 +52,9 @@ class MainActivity : AppCompatActivity() {
     private var isDocumentStartScriptRegistered = false
     private var pendingPermissionRequest: PermissionRequest? = null
     private var lastBackPressedTime = 0L
+    private var sharpnessLevel = DEFAULT_SHARPNESS_LEVEL
+    private var remoteBackDownTime = 0L
+    private var remoteBackLongPressHandled = false
 
     private val recordAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -74,6 +78,10 @@ class MainActivity : AppCompatActivity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+
+        sharpnessLevel = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getInt(KEY_SHARPNESS, DEFAULT_SHARPNESS_LEVEL)
+            .coerceIn(0, 3)
 
         setContentView(R.layout.activity_main)
         webView = findViewById(R.id.webView)
@@ -173,6 +181,42 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
+        if (!isGamepadSource(event.source)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                (event.keyCode == KeyEvent.KEYCODE_MENU ||
+                    event.keyCode == KeyEvent.KEYCODE_INFO ||
+                    event.keyCode == KeyEvent.KEYCODE_SETTINGS ||
+                    event.keyCode == KeyEvent.KEYCODE_PROG_BLUE)
+            ) {
+                cycleSharpnessLevel()
+                return true
+            }
+
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                when (event.action) {
+                    KeyEvent.ACTION_DOWN -> {
+                        if (event.repeatCount == 0) {
+                            remoteBackDownTime = event.eventTime
+                            remoteBackLongPressHandled = false
+                        } else if (remoteBackLongPressHandled) {
+                            return true
+                        } else if (event.eventTime - remoteBackDownTime >= LONG_PRESS_THRESHOLD_MS) {
+                            remoteBackLongPressHandled = true
+                            cycleSharpnessLevel()
+                            return true
+                        }
+                    }
+
+                    KeyEvent.ACTION_UP -> {
+                        if (remoteBackLongPressHandled) {
+                            remoteBackLongPressHandled = false
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+
         return super.dispatchKeyEvent(event)
     }
 
@@ -224,7 +268,7 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(XboxTvBridge(), BRIDGE_NAME)
 
-        val xcloudScript = buildXCloudScript(activeStreamProfile)
+        val xcloudScript = buildXCloudScript(activeStreamProfile, sharpnessLevel)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(
                 webView,
@@ -246,7 +290,10 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!isDocumentStartScriptRegistered && isXboxOrigin(url)) {
-                    view?.evaluateJavascript(buildXCloudScript(activeStreamProfile), null)
+                    view?.evaluateJavascript(
+                        buildXCloudScript(activeStreamProfile, sharpnessLevel),
+                        null
+                    )
                 }
                 ensureWebViewFocus()
             }
@@ -260,6 +307,33 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun cycleSharpnessLevel() {
+        sharpnessLevel = (sharpnessLevel + 1) % 4
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_SHARPNESS, sharpnessLevel)
+            .apply()
+
+        if (::webView.isInitialized) {
+            webView.evaluateJavascript(
+                "window.__xboxTvSetSharpness && window.__xboxTvSetSharpness($sharpnessLevel);",
+                null
+            )
+        }
+
+        val labelRes = when (sharpnessLevel) {
+            0 -> R.string.sharpness_off
+            1 -> R.string.sharpness_low
+            2 -> R.string.sharpness_medium
+            else -> R.string.sharpness_high
+        }
+        Toast.makeText(
+            this,
+            getString(R.string.sharpness_toast, getString(labelRes)),
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun determineAutoStreamProfile(): StreamProfile {
@@ -414,7 +488,7 @@ class MainActivity : AppCompatActivity() {
         return String.format(Locale.US, "%.4f", scale)
     }
 
-    private fun buildXCloudScript(profile: StreamProfile): String {
+    private fun buildXCloudScript(profile: StreamProfile, initialSharpness: Int): String {
         val menuScale = computeViewportScale(TARGET_MENU_VIEWPORT_WIDTH)
         val gameScale = computeViewportScale(profile.width)
 
@@ -471,10 +545,70 @@ class MainActivity : AppCompatActivity() {
                     gameWidth: ${profile.width},
                     gameScale: '$gameScale'
                 };
+                window.__xboxTvSharpness = $initialSharpness;
 
                 var STYLE_ID = 'xbox-tv-1080p-style';
+                var SVG_ID = 'xbox-tv-svg-filters';
+                var MATRIX_ID = 'xbox-tv-sharpen-matrix';
+                var SVG_NS = 'http://www.w3.org/2000/svg';
                 var lastReportedRes = '';
                 var syncTimer = null;
+
+                function ensureSvgSharpnessFilter(level) {
+                    var host = document.body || document.documentElement;
+                    if (!host) return;
+
+                    var svg = document.getElementById(SVG_ID);
+                    if (!svg) {
+                        svg = document.createElementNS(SVG_NS, 'svg');
+                        svg.setAttribute('id', SVG_ID);
+                        svg.setAttribute('aria-hidden', 'true');
+                        svg.style.cssText = 'position:fixed;width:0;height:0;overflow:hidden;pointer-events:none';
+
+                        var filter = document.createElementNS(SVG_NS, 'filter');
+                        filter.setAttribute('id', 'xbox-tv-sharpen');
+                        filter.setAttribute('color-interpolation-filters', 'sRGB');
+
+                        var matrix = document.createElementNS(SVG_NS, 'feConvolveMatrix');
+                        matrix.setAttribute('id', MATRIX_ID);
+                        matrix.setAttribute('order', '3');
+                        matrix.setAttribute('preserveAlpha', 'true');
+                        matrix.setAttribute('kernelMatrix', '0 0 0 0 1 0 0 0 0');
+
+                        filter.appendChild(matrix);
+                        svg.appendChild(filter);
+                        host.appendChild(svg);
+                    }
+
+                    var kernel;
+                    if (level === 1) {
+                        kernel = '0 -0.3 0 -0.3 2.2 -0.3 0 -0.3 0';
+                    } else if (level === 2) {
+                        kernel = '0 -0.55 0 -0.55 3.2 -0.55 0 -0.55 0';
+                    } else if (level === 3) {
+                        kernel = '0 -0.9 0 -0.9 4.6 -0.9 0 -0.9 0';
+                    } else {
+                        kernel = '0 0 0 0 1 0 0 0 0';
+                    }
+
+                    var matrixEl = document.getElementById(MATRIX_ID);
+                    if (matrixEl && matrixEl.getAttribute('kernelMatrix') !== kernel) {
+                        matrixEl.setAttribute('kernelMatrix', kernel);
+                    }
+                }
+
+                function getVideoFilterCss(level) {
+                    if (level === 1) {
+                        return 'filter: url(#xbox-tv-sharpen) contrast(1.03) saturate(1.04) !important;';
+                    }
+                    if (level === 2) {
+                        return 'filter: url(#xbox-tv-sharpen) contrast(1.05) saturate(1.06) !important;';
+                    }
+                    if (level === 3) {
+                        return 'filter: url(#xbox-tv-sharpen) contrast(1.08) saturate(1.08) !important;';
+                    }
+                    return 'filter: none !important;';
+                }
 
                 function isWebRtcVideo(v) {
                     return v != null && v.srcObject != null;
@@ -555,18 +689,27 @@ class MainActivity : AppCompatActivity() {
 
                     var existingStyle = document.getElementById(STYLE_ID);
                     if (inGame) {
+                        var level = typeof window.__xboxTvSharpness === 'number'
+                            ? window.__xboxTvSharpness
+                            : $initialSharpness;
+                        ensureSvgSharpnessFilter(level);
+                        var desiredCss =
+                            'video { ' +
+                            'width: 100vw !important; ' +
+                            'height: 100vh !important; ' +
+                            'max-width: 100vw !important; ' +
+                            'max-height: 100vh !important; ' +
+                            'object-fit: contain !important; ' +
+                            getVideoFilterCss(level) +
+                            ' }';
+
                         if (!existingStyle) {
                             var style = document.createElement('style');
                             style.id = STYLE_ID;
-                            style.textContent =
-                                'video { ' +
-                                'width: 100vw !important; ' +
-                                'height: 100vh !important; ' +
-                                'max-width: 100vw !important; ' +
-                                'max-height: 100vh !important; ' +
-                                'object-fit: contain !important; ' +
-                                '}';
+                            style.textContent = desiredCss;
                             head.appendChild(style);
+                        } else if (existingStyle.textContent !== desiredCss) {
+                            existingStyle.textContent = desiredCss;
                         }
                     } else if (existingStyle && existingStyle.parentNode) {
                         existingStyle.parentNode.removeChild(existingStyle);
@@ -574,6 +717,10 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 window.__xboxTvSyncMode = syncViewportMode;
+                window.__xboxTvSetSharpness = function(level) {
+                    window.__xboxTvSharpness = level;
+                    syncViewportMode();
+                };
 
                 function scheduleSync() {
                     if (syncTimer !== null) return;
@@ -702,7 +849,12 @@ class MainActivity : AppCompatActivity() {
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
         private const val TARGET_MENU_VIEWPORT_WIDTH = 1280
         private const val BACK_PRESS_EXIT_WINDOW_MS = 2_000L
+        private const val LONG_PRESS_THRESHOLD_MS = 500L
         private const val BRIDGE_NAME = "XboxTvBridge"
+
+        private const val PREFS_NAME = "xbox_tv_prefs"
+        private const val KEY_SHARPNESS = "sharpness_level"
+        private const val DEFAULT_SHARPNESS_LEVEL = 2
 
         private const val MIN_MBPS_FOR_1440P = 30
         private const val MIN_MBPS_FOR_1080P = 15
