@@ -3,9 +3,9 @@
     <string name="app_name">Xbox Cloud TV</string>
     <string name="press_back_again_to_exit">Premi di nuovo Indietro per uscire</string>
     <string name="stream_resolution_toast">Stream: %1$dx%2$d (Auto: %3$s)</string>
-    <string name="sharpness_toast">Nitidezza: %1$s</string>
-    <string name="sharpness_off">Disattivata</string>
-    <string name="sharpness_low">Leggera</string>
-    <string name="sharpness_medium">Media</string>
-    <string name="sharpness_high">Forte</string>
+    <string name="sharpness_toast">Filtro video: %1$s</string>
+    <string name="sharpness_off">Disattivato (Zero Lag)</string>
+    <string name="sharpness_low">Contrasto+ (Leggero)</string>
+    <string name="sharpness_medium">Nitidezza Leggera (GPU)</string>
+    <string name="sharpness_high">Nitidezza Media (GPU)</string>
 </resources>

@@ -42,8 +42,8 @@ import java.util.Locale
 /**
  * Fullscreen Android TV WebView wrapper for Xbox Cloud Gaming (`https://play.xbox.com`)
  * with native Gamepad API focus/input handling, Windows Desktop Client Hints,
- * auto-selected stream resolution (720p/1080p/1440p), and an in-game Clarity Boost
- * SVG sharpening filter toggleable from the TV remote.
+ * auto-selected stream resolution (720p/1080p/1440p), and optional in-game video filters
+ * defaulting to Zero-Lag hardware overlay mode.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -52,7 +52,7 @@ class MainActivity : AppCompatActivity() {
     private var isDocumentStartScriptRegistered = false
     private var pendingPermissionRequest: PermissionRequest? = null
     private var lastBackPressedTime = 0L
-    private var sharpnessLevel = DEFAULT_SHARPNESS_LEVEL
+    private var sharpnessLevel = DEFAULT_VIDEO_FILTER
     private var remoteBackDownTime = 0L
     private var remoteBackLongPressHandled = false
 
@@ -80,7 +80,7 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
         sharpnessLevel = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getInt(KEY_SHARPNESS, DEFAULT_SHARPNESS_LEVEL)
+            .getInt(KEY_VIDEO_FILTER, DEFAULT_VIDEO_FILTER)
             .coerceIn(0, 3)
 
         setContentView(R.layout.activity_main)
@@ -313,7 +313,7 @@ class MainActivity : AppCompatActivity() {
         sharpnessLevel = (sharpnessLevel + 1) % 4
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .edit()
-            .putInt(KEY_SHARPNESS, sharpnessLevel)
+            .putInt(KEY_VIDEO_FILTER, sharpnessLevel)
             .apply()
 
         if (::webView.isInitialized) {
@@ -554,7 +554,19 @@ class MainActivity : AppCompatActivity() {
                 var lastReportedRes = '';
                 var syncTimer = null;
 
+                function removeSvgSharpnessFilter() {
+                    var svg = document.getElementById(SVG_ID);
+                    if (svg && svg.parentNode) {
+                        svg.parentNode.removeChild(svg);
+                    }
+                }
+
                 function ensureSvgSharpnessFilter(level) {
+                    if (level < 2) {
+                        removeSvgSharpnessFilter();
+                        return;
+                    }
+
                     var host = document.body || document.documentElement;
                     if (!host) return;
 
@@ -580,16 +592,9 @@ class MainActivity : AppCompatActivity() {
                         host.appendChild(svg);
                     }
 
-                    var kernel;
-                    if (level === 1) {
-                        kernel = '0 -0.3 0 -0.3 2.2 -0.3 0 -0.3 0';
-                    } else if (level === 2) {
-                        kernel = '0 -0.55 0 -0.55 3.2 -0.55 0 -0.55 0';
-                    } else if (level === 3) {
-                        kernel = '0 -0.9 0 -0.9 4.6 -0.9 0 -0.9 0';
-                    } else {
-                        kernel = '0 0 0 0 1 0 0 0 0';
-                    }
+                    var kernel = level === 2
+                        ? '0 -0.28 0 -0.28 2.12 -0.28 0 -0.28 0'
+                        : '0 -0.5 0 -0.5 3.0 -0.5 0 -0.5 0';
 
                     var matrixEl = document.getElementById(MATRIX_ID);
                     if (matrixEl && matrixEl.getAttribute('kernelMatrix') !== kernel) {
@@ -599,15 +604,16 @@ class MainActivity : AppCompatActivity() {
 
                 function getVideoFilterCss(level) {
                     if (level === 1) {
-                        return 'filter: url(#xbox-tv-sharpen) contrast(1.03) saturate(1.04) !important;';
+                        return 'filter: contrast(1.07) saturate(1.08) !important;';
                     }
                     if (level === 2) {
-                        return 'filter: url(#xbox-tv-sharpen) contrast(1.05) saturate(1.06) !important;';
+                        return 'filter: url(#xbox-tv-sharpen) contrast(1.03) saturate(1.04) !important;';
                     }
                     if (level === 3) {
-                        return 'filter: url(#xbox-tv-sharpen) contrast(1.08) saturate(1.08) !important;';
+                        return 'filter: url(#xbox-tv-sharpen) contrast(1.05) saturate(1.06) !important;';
                     }
-                    return 'filter: none !important;';
+                    // Level 0: omit CSS filter completely so Chromium keeps zero-copy hardware overlay.
+                    return '';
                 }
 
                 function isWebRtcVideo(v) {
@@ -693,14 +699,15 @@ class MainActivity : AppCompatActivity() {
                             ? window.__xboxTvSharpness
                             : $initialSharpness;
                         ensureSvgSharpnessFilter(level);
+                        var filterCss = getVideoFilterCss(level);
                         var desiredCss =
                             'video { ' +
                             'width: 100vw !important; ' +
                             'height: 100vh !important; ' +
                             'max-width: 100vw !important; ' +
                             'max-height: 100vh !important; ' +
-                            'object-fit: contain !important; ' +
-                            getVideoFilterCss(level) +
+                            'object-fit: contain !important;' +
+                            (filterCss ? ' ' + filterCss : '') +
                             ' }';
 
                         if (!existingStyle) {
@@ -711,8 +718,11 @@ class MainActivity : AppCompatActivity() {
                         } else if (existingStyle.textContent !== desiredCss) {
                             existingStyle.textContent = desiredCss;
                         }
-                    } else if (existingStyle && existingStyle.parentNode) {
-                        existingStyle.parentNode.removeChild(existingStyle);
+                    } else {
+                        removeSvgSharpnessFilter();
+                        if (existingStyle && existingStyle.parentNode) {
+                            existingStyle.parentNode.removeChild(existingStyle);
+                        }
                     }
                 }
 
@@ -724,10 +734,11 @@ class MainActivity : AppCompatActivity() {
 
                 function scheduleSync() {
                     if (syncTimer !== null) return;
+                    var delay = isInGame() ? 500 : 200;
                     syncTimer = setTimeout(function() {
                         syncTimer = null;
                         syncViewportMode();
-                    }, 200);
+                    }, delay);
                 }
 
                 syncViewportMode();
@@ -853,8 +864,8 @@ class MainActivity : AppCompatActivity() {
         private const val BRIDGE_NAME = "XboxTvBridge"
 
         private const val PREFS_NAME = "xbox_tv_prefs"
-        private const val KEY_SHARPNESS = "sharpness_level"
-        private const val DEFAULT_SHARPNESS_LEVEL = 2
+        private const val KEY_VIDEO_FILTER = "video_filter_mode"
+        private const val DEFAULT_VIDEO_FILTER = 0
 
         private const val MIN_MBPS_FOR_1440P = 30
         private const val MIN_MBPS_FOR_1080P = 15
