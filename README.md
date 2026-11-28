@@ -6,9 +6,10 @@ Wrapper Android TV (minimo **Android TV 12 / API 31**) in Kotlin per **Xbox Clou
 
 - **Android TV 12+ (`minSdk = 31`, `targetSdk = 35`)**: tema fullscreen scuro `#101010`, orientamento landscape, banner Android TV (`320x180dp`) e supporto `LEANBACK_LAUNCHER` + `LAUNCHER`.
 - **Chromium WebView & Auth**: JavaScript, DOM Storage, database, cookie e cookie di terze parti (`flush()` su `onPause`/`onStop`), flusso OAuth Microsoft interno (`login.live.com`, `login.microsoftonline.com`), concessione permessi DRM (`RESOURCE_PROTECTED_MEDIA_ID`) e microfono WebRTC (`RESOURCE_AUDIO_CAPTURE`).
-- **Sblocco 1080p e scaling dinamico**:
-  - User-Agent Windows Desktop Edge/Chrome e Client Hints (`WebSettingsCompat.setUserAgentMetadata` con piattaforma `Windows` e `navigator.platform = "Win32"`) per negoziare il profilo WebRTC 1080p HQ ed evitare il fallback Android a 720p.
-  - Scaling dinamico del viewport via `WebViewCompat.addDocumentStartJavaScript` (con fallback in `onPageFinished`) su `https://*.xbox.com`: UI leggibile in **Modalità Menu** (`1280×720`) e passaggio automatico a **Modalità In-Game** (`1920×1080` + CSS `100vw` × `100vh` `object-fit: contain`) all'avvio del gioco, con notifica Toast della risoluzione effettiva dello stream.
+- **Auto-Risoluzione (720p / 1080p / 1440p) e scaling dinamico**:
+  - User-Agent Windows Desktop Edge/Chrome e Client Hints (`WebSettingsCompat.setUserAgentMetadata` con piattaforma `Windows` e `navigator.platform = "Win32"`) per negoziare i profili HQ (nota: Xbox Cloud Gaming supporta al massimo **1440p** con Ultimate, non 4K).
+  - Selezione automatica del profilo target (`720p`, `1080p` o `1440p`) in base a risoluzione fisica del pannello TV, supporto hardware decoder H.264 60fps (`MediaCodecList`) e banda stimata (`ConnectivityManager`).
+  - Scaling dinamico del viewport via `WebViewCompat.addDocumentStartJavaScript` (con fallback in `onPageFinished`) su `https://*.xbox.com`: UI leggibile in **Modalità Menu** (`1280×720`) e passaggio automatico a **Modalità In-Game** (solo sullo stream WebRTC reale, ignorando trailer e video pubblicitari) con notifica Toast della risoluzione effettiva negoziata.
 - **Gamepad API**: focus persistente sulla WebView, intercettazione di `KEYCODE_BACK` da `SOURCE_GAMEPAD`/`SOURCE_JOYSTICK` o `FLAG_FALLBACK` (evita che il tasto **B** chiuda l'app) e gestione del tasto Indietro del telecomando TV tramite `OnBackPressedDispatcher` (doppia pressione entro 2 secondi per uscire).
 
 ## Compilazione APK

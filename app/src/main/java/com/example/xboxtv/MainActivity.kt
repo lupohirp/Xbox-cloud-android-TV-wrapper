@@ -5,6 +5,10 @@ import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
@@ -38,11 +42,12 @@ import java.util.Locale
 /**
  * Fullscreen Android TV WebView wrapper for Xbox Cloud Gaming (`https://play.xbox.com`)
  * with native Gamepad API focus/input handling, Windows Desktop Client Hints, and
- * dynamic viewport scaling (TV-sized menus vs. exact 1920x1080 in-game rendering).
+ * auto-selected stream resolution (720p/1080p/1440p) applied dynamically in-game.
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var activeStreamProfile: StreamProfile
     private var isDocumentStartScriptRegistered = false
     private var pendingPermissionRequest: PermissionRequest? = null
     private var lastBackPressedTime = 0L
@@ -137,11 +142,16 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         hideSystemBars()
-        if (::webView.isInitialized) {
+        if (::webView.isInitialized && ::activeStreamProfile.isInitialized) {
             val menuScale = computeViewportScale(TARGET_MENU_VIEWPORT_WIDTH)
-            val gameScale = computeViewportScale(TARGET_GAME_VIEWPORT_WIDTH)
+            val gameScale = computeViewportScale(activeStreamProfile.width)
             webView.evaluateJavascript(
-                "window.__xboxTvScales = { menu: '$menuScale', game: '$gameScale' }; " +
+                "window.__xboxTvConfig = { " +
+                    "menuWidth: $TARGET_MENU_VIEWPORT_WIDTH, " +
+                    "menuScale: '$menuScale', " +
+                    "gameWidth: ${activeStreamProfile.width}, " +
+                    "gameScale: '$gameScale' " +
+                    "}; " +
                     "window.__xboxTvSyncMode && window.__xboxTvSyncMode();",
                 null
             )
@@ -175,6 +185,8 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
+        activeStreamProfile = determineAutoStreamProfile()
+
         webView.setBackgroundColor(Color.parseColor("#101010"))
         webView.isFocusable = true
         webView.isFocusableInTouchMode = true
@@ -202,7 +214,7 @@ class MainActivity : AppCompatActivity() {
         configureDesktopUserAgentMetadata()
 
         // Let Chromium honor dynamic <meta name="viewport"> switching between Menu Mode
-        // (1280px TV-readable UI) and In-Game Mode (1920x1080 full-screen stream).
+        // (1280px TV-readable UI) and In-Game Mode (auto-selected 720p/1080p/1440p).
         webView.setInitialScale(0)
 
         CookieManager.getInstance().apply {
@@ -212,7 +224,7 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(XboxTvBridge(), BRIDGE_NAME)
 
-        val xcloudScript = buildXCloudScript()
+        val xcloudScript = buildXCloudScript(activeStreamProfile)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(
                 webView,
@@ -234,7 +246,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!isDocumentStartScriptRegistered && isXboxOrigin(url)) {
-                    view?.evaluateJavascript(buildXCloudScript(), null)
+                    view?.evaluateJavascript(buildXCloudScript(activeStreamProfile), null)
                 }
                 ensureWebViewFocus()
             }
@@ -247,6 +259,73 @@ class MainActivity : AppCompatActivity() {
                     handleWebPermissionRequest(permissionRequest)
                 }
             }
+        }
+    }
+
+    private fun determineAutoStreamProfile(): StreamProfile {
+        val (panelWidth, panelHeight) = getPhysicalDisplaySize()
+        val (downMbps, isEthernet) = getNetworkBandwidthInfo()
+
+        return when {
+            panelWidth > 1920 &&
+                panelHeight > 1080 &&
+                supportsHardwareAvc(2560, 1440, 60.0) &&
+                ((downMbps != null && downMbps >= MIN_MBPS_FOR_1440P) || (downMbps == null && isEthernet)) ->
+                PROFILE_1440P
+
+            panelWidth >= 1920 &&
+                panelHeight >= 1080 &&
+                supportsHardwareAvc(1920, 1080, 60.0) &&
+                (downMbps == null || downMbps >= MIN_MBPS_FOR_1080P) ->
+                PROFILE_1080P
+
+            else -> PROFILE_720P
+        }
+    }
+
+    private fun getPhysicalDisplaySize(): Pair<Int, Int> {
+        display?.mode?.let { mode ->
+            return maxOf(mode.physicalWidth, mode.physicalHeight) to
+                minOf(mode.physicalWidth, mode.physicalHeight)
+        }
+        val bounds = windowManager.currentWindowMetrics.bounds
+        return maxOf(bounds.width(), bounds.height()) to
+            minOf(bounds.width(), bounds.height())
+    }
+
+    private fun supportsHardwareAvc(width: Int, height: Int, fps: Double): Boolean {
+        return try {
+            val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            codecs.any { info ->
+                if (info.isEncoder || !info.isHardwareAccelerated || info.isSoftwareOnly) {
+                    return@any false
+                }
+                if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) {
+                    return@any false
+                }
+                try {
+                    val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps) == true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun getNetworkBandwidthInfo(): Pair<Int?, Boolean> {
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+            val downMbps = caps?.linkDownstreamBandwidthKbps
+                ?.takeIf { it > 0 }
+                ?.div(1000)
+            val isEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+            downMbps to isEthernet
+        } catch (_: Exception) {
+            null to false
         }
     }
 
@@ -335,9 +414,9 @@ class MainActivity : AppCompatActivity() {
         return String.format(Locale.US, "%.4f", scale)
     }
 
-    private fun buildXCloudScript(): String {
+    private fun buildXCloudScript(profile: StreamProfile): String {
         val menuScale = computeViewportScale(TARGET_MENU_VIEWPORT_WIDTH)
-        val gameScale = computeViewportScale(TARGET_GAME_VIEWPORT_WIDTH)
+        val gameScale = computeViewportScale(profile.width)
 
         return """
             (function() {
@@ -352,10 +431,10 @@ class MainActivity : AppCompatActivity() {
                 } catch (e) {}
 
                 var screenProps = {
-                    width: 1920,
-                    height: 1080,
-                    availWidth: 1920,
-                    availHeight: 1080,
+                    width: ${profile.width},
+                    height: ${profile.height},
+                    availWidth: ${profile.width},
+                    availHeight: ${profile.height},
                     colorDepth: 24,
                     pixelDepth: 24
                 };
@@ -386,11 +465,20 @@ class MainActivity : AppCompatActivity() {
                     overrideProps(Navigator.prototype, navProps);
                 }
 
-                window.__xboxTvScales = { menu: '$menuScale', game: '$gameScale' };
+                window.__xboxTvConfig = {
+                    menuWidth: $TARGET_MENU_VIEWPORT_WIDTH,
+                    menuScale: '$menuScale',
+                    gameWidth: ${profile.width},
+                    gameScale: '$gameScale'
+                };
 
                 var STYLE_ID = 'xbox-tv-1080p-style';
                 var lastReportedRes = '';
                 var syncTimer = null;
+
+                function isWebRtcVideo(v) {
+                    return v != null && v.srcObject != null;
+                }
 
                 function isInGame() {
                     if (window.location.pathname.indexOf('/launch/') !== -1) {
@@ -398,8 +486,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     var videos = document.querySelectorAll('video');
                     for (var i = 0; i < videos.length; i++) {
-                        var v = videos[i];
-                        if (v.srcObject != null || (v.videoWidth > 0 && !v.ended)) {
+                        if (isWebRtcVideo(videos[i])) {
                             return true;
                         }
                     }
@@ -414,6 +501,7 @@ class MainActivity : AppCompatActivity() {
                             v.__xboxTvTracked = true;
 
                             function reportResolution() {
+                                if (!isWebRtcVideo(v)) return;
                                 if (v.videoWidth > 0 && v.videoHeight > 0) {
                                     var res = v.videoWidth + 'x' + v.videoHeight;
                                     if (res !== lastReportedRes) {
@@ -428,6 +516,7 @@ class MainActivity : AppCompatActivity() {
 
                             v.addEventListener('loadedmetadata', reportResolution);
                             v.addEventListener('resize', reportResolution);
+                            v.addEventListener('playing', reportResolution);
                             reportResolution();
                         })(videos[i]);
                     }
@@ -439,11 +528,20 @@ class MainActivity : AppCompatActivity() {
                     var head = document.head || document.getElementsByTagName('head')[0];
                     if (!head) return;
 
-                    var s = window.__xboxTvScales || { menu: '$menuScale', game: '$gameScale' };
+                    var cfg = window.__xboxTvConfig || {
+                        menuWidth: $TARGET_MENU_VIEWPORT_WIDTH,
+                        menuScale: '$menuScale',
+                        gameWidth: ${profile.width},
+                        gameScale: '$gameScale'
+                    };
                     var inGame = isInGame();
+                    if (!inGame) {
+                        lastReportedRes = '';
+                    }
+
                     var targetContent = inGame
-                        ? ('width=1920, initial-scale=' + s.game + ', minimum-scale=' + s.game + ', maximum-scale=' + s.game + ', user-scalable=no')
-                        : ('width=1280, initial-scale=' + s.menu + ', minimum-scale=' + s.menu + ', maximum-scale=' + s.menu + ', user-scalable=no');
+                        ? ('width=' + cfg.gameWidth + ', initial-scale=' + cfg.gameScale + ', minimum-scale=' + cfg.gameScale + ', maximum-scale=' + cfg.gameScale + ', user-scalable=no')
+                        : ('width=' + cfg.menuWidth + ', initial-scale=' + cfg.menuScale + ', minimum-scale=' + cfg.menuScale + ', maximum-scale=' + cfg.menuScale + ', user-scalable=no');
 
                     var meta = head.querySelector('meta[name="viewport"]');
                     if (!meta) {
@@ -572,14 +670,25 @@ class MainActivity : AppCompatActivity() {
             (host == "xbox.com" || host.endsWith(".xbox.com"))
     }
 
+    private data class StreamProfile(
+        val width: Int,
+        val height: Int,
+        val label: String
+    )
+
     private inner class XboxTvBridge {
         @JavascriptInterface
         fun onStreamInfo(width: Int, height: Int) {
             if (width <= 0 || height <= 0) return
             runOnUiThread {
+                val targetLabel = if (::activeStreamProfile.isInitialized) {
+                    activeStreamProfile.label
+                } else {
+                    PROFILE_1080P.label
+                }
                 Toast.makeText(
                     this@MainActivity,
-                    getString(R.string.stream_resolution_toast, width, height),
+                    getString(R.string.stream_resolution_toast, width, height, targetLabel),
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -592,8 +701,14 @@ class MainActivity : AppCompatActivity() {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
         private const val TARGET_MENU_VIEWPORT_WIDTH = 1280
-        private const val TARGET_GAME_VIEWPORT_WIDTH = 1920
         private const val BACK_PRESS_EXIT_WINDOW_MS = 2_000L
         private const val BRIDGE_NAME = "XboxTvBridge"
+
+        private const val MIN_MBPS_FOR_1440P = 30
+        private const val MIN_MBPS_FOR_1080P = 15
+
+        private val PROFILE_1440P = StreamProfile(2560, 1440, "1440p")
+        private val PROFILE_1080P = StreamProfile(1920, 1080, "1080p")
+        private val PROFILE_720P = StreamProfile(1280, 720, "720p")
     }
 }
