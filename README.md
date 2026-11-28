@@ -15,10 +15,10 @@ Wrapper Android TV (minimo **Android TV 12 / API 31**) in Kotlin per **Xbox Clou
 ## Compilazione APK
 
 ### GitHub Actions (consigliato)
-Il workflow [.github/workflows/build-apk.yml](.github/workflows/build-apk.yml) compila automaticamente l'APK debug su `push` in `main` o manualmente via `workflow_dispatch` usando JDK 17 e Gradle 8.9, caricando l'artifact `xbox-tv-webview-apk`.
+Il workflow [.github/workflows/build-apk.yml](.github/workflows/build-apk.yml) compila automaticamente l'APK release (con R8/minify, `shrinkResources` e firma debug per sideload immediato) su `push` in `main` o manualmente via `workflow_dispatch` usando JDK 17 e Gradle 8.9, caricando l'artifact `xbox-tv-webview-apk`.
 
 ### Build locale (richiede Android SDK + Gradle 8.9)
 ```bash
-gradle assembleDebug
+gradle assembleRelease
 ```
-L'APK viene generato in `app/build/outputs/apk/debug/app-debug.apk`.
+L'APK viene generato in `app/build/outputs/apk/release/app-release.apk`.
