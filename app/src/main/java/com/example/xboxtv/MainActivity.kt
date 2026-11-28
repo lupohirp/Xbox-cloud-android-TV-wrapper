@@ -42,8 +42,8 @@ import java.util.Locale
 /**
  * Fullscreen Android TV WebView wrapper for Xbox Cloud Gaming (`https://play.xbox.com`)
  * with native Gamepad API focus/input handling, Windows Desktop Client Hints,
- * auto-selected stream resolution (720p/1080p/1440p), and optional in-game video filters
- * defaulting to Zero-Lag hardware overlay mode.
+ * H.264 High Profile prioritization, resolution-matched 1:2 4K viewport scaling,
+ * and single-pass SVG sharpening presets toggleable from the TV remote.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -152,13 +152,16 @@ class MainActivity : AppCompatActivity() {
         hideSystemBars()
         if (::webView.isInitialized && ::activeStreamProfile.isInitialized) {
             val menuScale = computeViewportScale(TARGET_MENU_VIEWPORT_WIDTH)
-            val gameScale = computeViewportScale(activeStreamProfile.width)
+            val scale1080 = computeViewportScale(TARGET_GAME_1080_WIDTH)
+            val scale1440 = computeViewportScale(TARGET_GAME_1440_WIDTH)
             webView.evaluateJavascript(
                 "window.__xboxTvConfig = { " +
                     "menuWidth: $TARGET_MENU_VIEWPORT_WIDTH, " +
                     "menuScale: '$menuScale', " +
-                    "gameWidth: ${activeStreamProfile.width}, " +
-                    "gameScale: '$gameScale' " +
+                    "game1080Width: $TARGET_GAME_1080_WIDTH, " +
+                    "game1080Scale: '$scale1080', " +
+                    "game1440Width: $TARGET_GAME_1440_WIDTH, " +
+                    "game1440Scale: '$scale1440' " +
                     "}; " +
                     "window.__xboxTvSyncMode && window.__xboxTvSyncMode();",
                 null
@@ -258,7 +261,7 @@ class MainActivity : AppCompatActivity() {
         configureDesktopUserAgentMetadata()
 
         // Let Chromium honor dynamic <meta name="viewport"> switching between Menu Mode
-        // (1280px TV-readable UI) and In-Game Mode (auto-selected 720p/1080p/1440p).
+        // (1280px TV-readable UI) and resolution-matched In-Game Mode (1920px or 2560px).
         webView.setInitialScale(0)
 
         CookieManager.getInstance().apply {
@@ -490,7 +493,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildXCloudScript(profile: StreamProfile, initialSharpness: Int): String {
         val menuScale = computeViewportScale(TARGET_MENU_VIEWPORT_WIDTH)
-        val gameScale = computeViewportScale(profile.width)
+        val scale1080 = computeViewportScale(TARGET_GAME_1080_WIDTH)
+        val scale1440 = computeViewportScale(TARGET_GAME_1440_WIDTH)
 
         return """
             (function() {
@@ -539,11 +543,77 @@ class MainActivity : AppCompatActivity() {
                     overrideProps(Navigator.prototype, navProps);
                 }
 
+                function prioritizeH264HighProfile() {
+                    function codecScore(c) {
+                        if (!c || !c.mimeType) return 3;
+                        if (c.mimeType.toLowerCase() === 'video/h264') {
+                            var fmtp = (c.sdpFmtpLine || '').toLowerCase();
+                            var m = fmtp.match(/profile-level-id=([0-9a-f]{2})/);
+                            if (m && m[1] === '64') return 0;
+                            if (m && m[1] === '4d') return 1;
+                            return 2;
+                        }
+                        return 3;
+                    }
+
+                    function sortCodecs(codecs) {
+                        return codecs
+                            .map(function(c, idx) { return { c: c, idx: idx, s: codecScore(c) }; })
+                            .sort(function(a, b) { return a.s !== b.s ? a.s - b.s : a.idx - b.idx; })
+                            .map(function(item) { return item.c; });
+                    }
+
+                    try {
+                        if (typeof RTCRtpTransceiver !== 'undefined' &&
+                            RTCRtpTransceiver.prototype &&
+                            RTCRtpTransceiver.prototype.setCodecPreferences) {
+                            var origSetPrefs = RTCRtpTransceiver.prototype.setCodecPreferences;
+                            RTCRtpTransceiver.prototype.setCodecPreferences = function(codecs) {
+                                if (Array.isArray(codecs) && codecs.some(function(c) {
+                                    return c && c.mimeType && c.mimeType.toLowerCase().indexOf('video/') === 0;
+                                })) {
+                                    try {
+                                        return origSetPrefs.call(this, sortCodecs(codecs));
+                                    } catch (err) {}
+                                }
+                                return origSetPrefs.call(this, codecs);
+                            };
+                        }
+
+                        if (typeof RTCPeerConnection !== 'undefined' &&
+                            RTCPeerConnection.prototype &&
+                            RTCPeerConnection.prototype.addTransceiver) {
+                            var origAddTransceiver = RTCPeerConnection.prototype.addTransceiver;
+                            RTCPeerConnection.prototype.addTransceiver = function(trackOrKind) {
+                                var tr = origAddTransceiver.apply(this, arguments);
+                                try {
+                                    var isVideo = trackOrKind === 'video' ||
+                                        (trackOrKind && trackOrKind.kind === 'video') ||
+                                        (tr && tr.receiver && tr.receiver.track && tr.receiver.track.kind === 'video');
+                                    if (isVideo && tr && typeof tr.setCodecPreferences === 'function' &&
+                                        typeof RTCRtpReceiver !== 'undefined' &&
+                                        RTCRtpReceiver.getCapabilities) {
+                                        var caps = RTCRtpReceiver.getCapabilities('video');
+                                        if (caps && caps.codecs && caps.codecs.length) {
+                                            tr.setCodecPreferences(sortCodecs(caps.codecs));
+                                        }
+                                    }
+                                } catch (err) {}
+                                return tr;
+                            };
+                        }
+                    } catch (e) {}
+                }
+
+                prioritizeH264HighProfile();
+
                 window.__xboxTvConfig = {
                     menuWidth: $TARGET_MENU_VIEWPORT_WIDTH,
                     menuScale: '$menuScale',
-                    gameWidth: ${profile.width},
-                    gameScale: '$gameScale'
+                    game1080Width: $TARGET_GAME_1080_WIDTH,
+                    game1080Scale: '$scale1080',
+                    game1440Width: $TARGET_GAME_1440_WIDTH,
+                    game1440Scale: '$scale1440'
                 };
                 window.__xboxTvSharpness = $initialSharpness;
 
@@ -562,7 +632,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 function ensureSvgSharpnessFilter(level) {
-                    if (level < 2) {
+                    if (level !== 1 && level !== 2) {
                         removeSvgSharpnessFilter();
                         return;
                     }
@@ -579,6 +649,10 @@ class MainActivity : AppCompatActivity() {
 
                         var filter = document.createElementNS(SVG_NS, 'filter');
                         filter.setAttribute('id', 'xbox-tv-sharpen');
+                        filter.setAttribute('x', '0%');
+                        filter.setAttribute('y', '0%');
+                        filter.setAttribute('width', '100%');
+                        filter.setAttribute('height', '100%');
                         filter.setAttribute('color-interpolation-filters', 'sRGB');
 
                         var matrix = document.createElementNS(SVG_NS, 'feConvolveMatrix');
@@ -592,9 +666,9 @@ class MainActivity : AppCompatActivity() {
                         host.appendChild(svg);
                     }
 
-                    var kernel = level === 2
-                        ? '0 -0.28 0 -0.28 2.12 -0.28 0 -0.28 0'
-                        : '0 -0.5 0 -0.5 3.0 -0.5 0 -0.5 0';
+                    var kernel = level === 1
+                        ? '0 -0.34 0 -0.34 2.36 -0.34 0 -0.34 0'
+                        : '0 -0.55 0 -0.55 3.2 -0.55 0 -0.55 0';
 
                     var matrixEl = document.getElementById(MATRIX_ID);
                     if (matrixEl && matrixEl.getAttribute('kernelMatrix') !== kernel) {
@@ -603,14 +677,13 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 function getVideoFilterCss(level) {
-                    if (level === 1) {
-                        return 'filter: contrast(1.07) saturate(1.08) !important;';
-                    }
-                    if (level === 2) {
-                        return 'filter: url(#xbox-tv-sharpen) contrast(1.03) saturate(1.04) !important;';
+                    // Levels 1 & 2 use a single-pass SVG convolution only (no chained contrast/saturate
+                    // offscreen pass), cutting GPU filter work drastically while keeping crisp edges.
+                    if (level === 1 || level === 2) {
+                        return 'filter: url(#xbox-tv-sharpen) !important;';
                     }
                     if (level === 3) {
-                        return 'filter: url(#xbox-tv-sharpen) contrast(1.05) saturate(1.06) !important;';
+                        return 'filter: contrast(1.07) saturate(1.08) !important;';
                     }
                     // Level 0: omit CSS filter completely so Chromium keeps zero-copy hardware overlay.
                     return '';
@@ -618,6 +691,17 @@ class MainActivity : AppCompatActivity() {
 
                 function isWebRtcVideo(v) {
                     return v != null && v.srcObject != null;
+                }
+
+                function getActiveVideoWidth() {
+                    var videos = document.querySelectorAll('video');
+                    for (var i = 0; i < videos.length; i++) {
+                        var v = videos[i];
+                        if (isWebRtcVideo(v) && v.videoWidth > 0) {
+                            return v.videoWidth;
+                        }
+                    }
+                    return 0;
                 }
 
                 function isInGame() {
@@ -671,16 +755,25 @@ class MainActivity : AppCompatActivity() {
                     var cfg = window.__xboxTvConfig || {
                         menuWidth: $TARGET_MENU_VIEWPORT_WIDTH,
                         menuScale: '$menuScale',
-                        gameWidth: ${profile.width},
-                        gameScale: '$gameScale'
+                        game1080Width: $TARGET_GAME_1080_WIDTH,
+                        game1080Scale: '$scale1080',
+                        game1440Width: $TARGET_GAME_1440_WIDTH,
+                        game1440Scale: '$scale1440'
                     };
                     var inGame = isInGame();
                     if (!inGame) {
                         lastReportedRes = '';
                     }
 
+                    // Match the viewport to 1920x1080 by default (exact 1:2 integer scale on 4K TVs),
+                    // switching to 2560x1440 only when the incoming WebRTC stream is actually 1440p.
+                    var activeVideoW = inGame ? getActiveVideoWidth() : 0;
+                    var use1440 = activeVideoW >= 2560;
+                    var targetGameW = use1440 ? cfg.game1440Width : cfg.game1080Width;
+                    var targetGameScale = use1440 ? cfg.game1440Scale : cfg.game1080Scale;
+
                     var targetContent = inGame
-                        ? ('width=' + cfg.gameWidth + ', initial-scale=' + cfg.gameScale + ', minimum-scale=' + cfg.gameScale + ', maximum-scale=' + cfg.gameScale + ', user-scalable=no')
+                        ? ('width=' + targetGameW + ', initial-scale=' + targetGameScale + ', minimum-scale=' + targetGameScale + ', maximum-scale=' + targetGameScale + ', user-scalable=no')
                         : ('width=' + cfg.menuWidth + ', initial-scale=' + cfg.menuScale + ', minimum-scale=' + cfg.menuScale + ', maximum-scale=' + cfg.menuScale + ', user-scalable=no');
 
                     var meta = head.querySelector('meta[name="viewport"]');
@@ -859,13 +952,15 @@ class MainActivity : AppCompatActivity() {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
         private const val TARGET_MENU_VIEWPORT_WIDTH = 1280
+        private const val TARGET_GAME_1080_WIDTH = 1920
+        private const val TARGET_GAME_1440_WIDTH = 2560
         private const val BACK_PRESS_EXIT_WINDOW_MS = 2_000L
         private const val LONG_PRESS_THRESHOLD_MS = 500L
         private const val BRIDGE_NAME = "XboxTvBridge"
 
         private const val PREFS_NAME = "xbox_tv_prefs"
-        private const val KEY_VIDEO_FILTER = "video_filter_mode"
-        private const val DEFAULT_VIDEO_FILTER = 0
+        private const val KEY_VIDEO_FILTER = "video_filter_v2"
+        private const val DEFAULT_VIDEO_FILTER = 1
 
         private const val MIN_MBPS_FOR_1440P = 30
         private const val MIN_MBPS_FOR_1080P = 15
