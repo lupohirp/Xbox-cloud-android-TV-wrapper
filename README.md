@@ -6,10 +6,9 @@ Wrapper Android TV (minimo **Android TV 12 / API 31**) in Kotlin per **Xbox Clou
 
 - **Android TV 12+ (`minSdk = 31`, `targetSdk = 35`)**: tema fullscreen scuro `#101010`, orientamento landscape, banner Android TV (`320x180dp`) e supporto `LEANBACK_LAUNCHER` + `LAUNCHER`.
 - **Chromium WebView & Auth**: JavaScript, DOM Storage, database, cookie e cookie di terze parti (`flush()` su `onPause`/`onStop`), flusso OAuth Microsoft interno (`login.live.com`, `login.microsoftonline.com`), concessione permessi DRM (`RESOURCE_PROTECTED_MEDIA_ID`) e microfono WebRTC (`RESOURCE_AUDIO_CAPTURE`).
-- **Sblocco 1080p e scaling viewport (1920x1080)**:
-  - User-Agent Windows Desktop Edge/Chrome per negoziare il profilo WebRTC 1080p HQ.
-  - `setInitialScale` calcolato dinamicamente rispetto alla larghezza fisica dello schermo (`100%` su pannelli 1080p, `200%` su pannelli 4K).
-  - Iniezione pre-caricamento via `WebViewCompat.addDocumentStartJavaScript` (con fallback in `onPageFinished`) su `https://*.xbox.com` per impostare `<meta name="viewport" content="width=1920, user-scalable=no">`, `window.screen` 1920x1080, `window.devicePixelRatio = 1` e CSS `100vw` x `100vh` (`object-fit: contain`) sull'elemento `video`.
+- **Sblocco 1080p e scaling dinamico**:
+  - User-Agent Windows Desktop Edge/Chrome e Client Hints (`WebSettingsCompat.setUserAgentMetadata` con piattaforma `Windows` e `navigator.platform = "Win32"`) per negoziare il profilo WebRTC 1080p HQ ed evitare il fallback Android a 720p.
+  - Scaling dinamico del viewport via `WebViewCompat.addDocumentStartJavaScript` (con fallback in `onPageFinished`) su `https://*.xbox.com`: UI leggibile in **Modalità Menu** (`1280×720`) e passaggio automatico a **Modalità In-Game** (`1920×1080` + CSS `100vw` × `100vh` `object-fit: contain`) all'avvio del gioco, con notifica Toast della risoluzione effettiva dello stream.
 - **Gamepad API**: focus persistente sulla WebView, intercettazione di `KEYCODE_BACK` da `SOURCE_GAMEPAD`/`SOURCE_JOYSTICK` o `FLAG_FALLBACK` (evita che il tasto **B** chiuda l'app) e gestione del tasto Indietro del telecomando TV tramite `OnBackPressedDispatcher` (doppia pressione entro 2 secondi per uscire).
 
 ## Compilazione APK

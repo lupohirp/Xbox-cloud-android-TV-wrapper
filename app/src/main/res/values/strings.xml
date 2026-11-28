@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">Xbox Cloud TV</string>
     <string name="press_back_again_to_exit">Premi di nuovo Indietro per uscire</string>
+    <string name="stream_resolution_toast">Stream: %1$dx%2$d</string>
 </resources>

@@ -14,6 +14,7 @@ import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -28,12 +29,16 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.util.Locale
 
 /**
  * Fullscreen Android TV WebView wrapper for Xbox Cloud Gaming (`https://play.xbox.com`)
- * with native Gamepad API focus/input handling and forced 1080p stream & viewport scaling.
+ * with native Gamepad API focus/input handling, Windows Desktop Client Hints, and
+ * dynamic viewport scaling (TV-sized menus vs. exact 1920x1080 in-game rendering).
  */
 class MainActivity : AppCompatActivity() {
 
@@ -114,6 +119,7 @@ class MainActivity : AppCompatActivity() {
         pendingPermissionRequest?.deny()
         pendingPermissionRequest = null
         if (::webView.isInitialized) {
+            webView.removeJavascriptInterface(BRIDGE_NAME)
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
         }
@@ -131,7 +137,15 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         hideSystemBars()
-        applyInitialWebViewScale()
+        if (::webView.isInitialized) {
+            val menuScale = computeViewportScale(TARGET_MENU_VIEWPORT_WIDTH)
+            val gameScale = computeViewportScale(TARGET_GAME_VIEWPORT_WIDTH)
+            webView.evaluateJavascript(
+                "window.__xboxTvScales = { menu: '$menuScale', game: '$gameScale' }; " +
+                    "window.__xboxTvSyncMode && window.__xboxTvSyncMode();",
+                null
+            )
+        }
         ensureWebViewFocus()
     }
 
@@ -185,17 +199,24 @@ class MainActivity : AppCompatActivity() {
             allowContentAccess = false
         }
 
-        applyInitialWebViewScale()
+        configureDesktopUserAgentMetadata()
+
+        // Let Chromium honor dynamic <meta name="viewport"> switching between Menu Mode
+        // (1280px TV-readable UI) and In-Game Mode (1920x1080 full-screen stream).
+        webView.setInitialScale(0)
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(webView, true)
         }
 
+        webView.addJavascriptInterface(XboxTvBridge(), BRIDGE_NAME)
+
+        val xcloudScript = buildXCloudScript()
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(
                 webView,
-                XCLOUD_1080P_SCRIPT,
+                xcloudScript,
                 setOf("https://*.xbox.com")
             )
             isDocumentStartScriptRegistered = true
@@ -213,7 +234,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!isDocumentStartScriptRegistered && isXboxOrigin(url)) {
-                    view?.evaluateJavascript(XCLOUD_1080P_SCRIPT, null)
+                    view?.evaluateJavascript(buildXCloudScript(), null)
                 }
                 ensureWebViewFocus()
             }
@@ -227,6 +248,41 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun configureDesktopUserAgentMetadata() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) return
+
+        val brands = listOf(
+            UserAgentMetadata.BrandVersion.Builder()
+                .setBrand("Microsoft Edge")
+                .setMajorVersion("131")
+                .setFullVersion("131.0.0.0")
+                .build(),
+            UserAgentMetadata.BrandVersion.Builder()
+                .setBrand("Chromium")
+                .setMajorVersion("131")
+                .setFullVersion("131.0.0.0")
+                .build(),
+            UserAgentMetadata.BrandVersion.Builder()
+                .setBrand("Not_A Brand")
+                .setMajorVersion("24")
+                .setFullVersion("24.0.0.0")
+                .build()
+        )
+
+        val metadata = UserAgentMetadata.Builder()
+            .setBrandVersionList(brands)
+            .setFullVersion("131.0.0.0")
+            .setPlatform("Windows")
+            .setPlatformVersion("10.0.0")
+            .setArchitecture("x86")
+            .setBitness(64)
+            .setModel("")
+            .setMobile(false)
+            .build()
+
+        WebSettingsCompat.setUserAgentMetadata(webView.settings, metadata)
     }
 
     private fun handleWebPermissionRequest(request: PermissionRequest) {
@@ -272,10 +328,197 @@ class MainActivity : AppCompatActivity() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun applyInitialWebViewScale() {
-        val widthPixels = resources.displayMetrics.widthPixels
-        val scalePercent = ((widthPixels * 100) / TARGET_VIEWPORT_WIDTH).coerceAtLeast(1)
-        webView.setInitialScale(scalePercent)
+    private fun computeViewportScale(targetWidth: Int): String {
+        val dm = resources.displayMetrics
+        val dpWidth = dm.widthPixels / dm.density
+        val scale = (dpWidth / targetWidth.toFloat()).coerceIn(0.25f, 3.0f)
+        return String.format(Locale.US, "%.4f", scale)
+    }
+
+    private fun buildXCloudScript(): String {
+        val menuScale = computeViewportScale(TARGET_MENU_VIEWPORT_WIDTH)
+        val gameScale = computeViewportScale(TARGET_GAME_VIEWPORT_WIDTH)
+
+        return """
+            (function() {
+                if (window.__xboxTv1080pInjected) return;
+                window.__xboxTv1080pInjected = true;
+
+                try {
+                    Object.defineProperty(window, 'devicePixelRatio', {
+                        get: function() { return 1; },
+                        configurable: true
+                    });
+                } catch (e) {}
+
+                var screenProps = {
+                    width: 1920,
+                    height: 1080,
+                    availWidth: 1920,
+                    availHeight: 1080,
+                    colorDepth: 24,
+                    pixelDepth: 24
+                };
+
+                function overrideProps(target, props) {
+                    if (!target) return;
+                    Object.keys(props).forEach(function(prop) {
+                        try {
+                            Object.defineProperty(target, prop, {
+                                get: function() { return props[prop]; },
+                                configurable: true
+                            });
+                        } catch (e) {}
+                    });
+                }
+
+                overrideProps(window.screen, screenProps);
+                if (typeof Screen !== 'undefined' && Screen.prototype) {
+                    overrideProps(Screen.prototype, screenProps);
+                }
+
+                var navProps = {
+                    platform: 'Win32',
+                    maxTouchPoints: 0
+                };
+                overrideProps(window.navigator, navProps);
+                if (typeof Navigator !== 'undefined' && Navigator.prototype) {
+                    overrideProps(Navigator.prototype, navProps);
+                }
+
+                window.__xboxTvScales = { menu: '$menuScale', game: '$gameScale' };
+
+                var STYLE_ID = 'xbox-tv-1080p-style';
+                var lastReportedRes = '';
+                var syncTimer = null;
+
+                function isInGame() {
+                    if (window.location.pathname.indexOf('/launch/') !== -1) {
+                        return true;
+                    }
+                    var videos = document.querySelectorAll('video');
+                    for (var i = 0; i < videos.length; i++) {
+                        var v = videos[i];
+                        if (v.srcObject != null || (v.videoWidth > 0 && !v.ended)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                function attachVideoListeners() {
+                    var videos = document.querySelectorAll('video');
+                    for (var i = 0; i < videos.length; i++) {
+                        (function(v) {
+                            if (v.__xboxTvTracked) return;
+                            v.__xboxTvTracked = true;
+
+                            function reportResolution() {
+                                if (v.videoWidth > 0 && v.videoHeight > 0) {
+                                    var res = v.videoWidth + 'x' + v.videoHeight;
+                                    if (res !== lastReportedRes) {
+                                        lastReportedRes = res;
+                                        if (window.$BRIDGE_NAME && window.$BRIDGE_NAME.onStreamInfo) {
+                                            window.$BRIDGE_NAME.onStreamInfo(v.videoWidth, v.videoHeight);
+                                        }
+                                    }
+                                    syncViewportMode();
+                                }
+                            }
+
+                            v.addEventListener('loadedmetadata', reportResolution);
+                            v.addEventListener('resize', reportResolution);
+                            reportResolution();
+                        })(videos[i]);
+                    }
+                }
+
+                function syncViewportMode() {
+                    attachVideoListeners();
+
+                    var head = document.head || document.getElementsByTagName('head')[0];
+                    if (!head) return;
+
+                    var s = window.__xboxTvScales || { menu: '$menuScale', game: '$gameScale' };
+                    var inGame = isInGame();
+                    var targetContent = inGame
+                        ? ('width=1920, initial-scale=' + s.game + ', minimum-scale=' + s.game + ', maximum-scale=' + s.game + ', user-scalable=no')
+                        : ('width=1280, initial-scale=' + s.menu + ', minimum-scale=' + s.menu + ', maximum-scale=' + s.menu + ', user-scalable=no');
+
+                    var meta = head.querySelector('meta[name="viewport"]');
+                    if (!meta) {
+                        meta = document.createElement('meta');
+                        meta.setAttribute('name', 'viewport');
+                        meta.setAttribute('content', targetContent);
+                        head.appendChild(meta);
+                    } else if (meta.getAttribute('content') !== targetContent) {
+                        meta.setAttribute('content', targetContent);
+                    }
+
+                    var existingStyle = document.getElementById(STYLE_ID);
+                    if (inGame) {
+                        if (!existingStyle) {
+                            var style = document.createElement('style');
+                            style.id = STYLE_ID;
+                            style.textContent =
+                                'video { ' +
+                                'width: 100vw !important; ' +
+                                'height: 100vh !important; ' +
+                                'max-width: 100vw !important; ' +
+                                'max-height: 100vh !important; ' +
+                                'object-fit: contain !important; ' +
+                                '}';
+                            head.appendChild(style);
+                        }
+                    } else if (existingStyle && existingStyle.parentNode) {
+                        existingStyle.parentNode.removeChild(existingStyle);
+                    }
+                }
+
+                window.__xboxTvSyncMode = syncViewportMode;
+
+                function scheduleSync() {
+                    if (syncTimer !== null) return;
+                    syncTimer = setTimeout(function() {
+                        syncTimer = null;
+                        syncViewportMode();
+                    }, 200);
+                }
+
+                syncViewportMode();
+
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', syncViewportMode, { once: true });
+                }
+
+                if (typeof history !== 'undefined') {
+                    var origPushState = history.pushState;
+                    history.pushState = function() {
+                        var ret = origPushState.apply(this, arguments);
+                        syncViewportMode();
+                        return ret;
+                    };
+                    var origReplaceState = history.replaceState;
+                    history.replaceState = function() {
+                        var ret = origReplaceState.apply(this, arguments);
+                        syncViewportMode();
+                        return ret;
+                    };
+                }
+                window.addEventListener('popstate', syncViewportMode);
+
+                var observerTarget = document.documentElement;
+                if (observerTarget && typeof MutationObserver !== 'undefined') {
+                    var observer = new MutationObserver(scheduleSync);
+                    observer.observe(observerTarget, {
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        attributeFilter: ['content']
+                    });
+                }
+            })();
+        """.trimIndent()
     }
 
     private fun configureBackNavigation() {
@@ -329,101 +572,28 @@ class MainActivity : AppCompatActivity() {
             (host == "xbox.com" || host.endsWith(".xbox.com"))
     }
 
+    private inner class XboxTvBridge {
+        @JavascriptInterface
+        fun onStreamInfo(width: Int, height: Int) {
+            if (width <= 0 || height <= 0) return
+            runOnUiThread {
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.stream_resolution_toast, width, height),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
     companion object {
         private const val XBOX_CLOUD_URL = "https://play.xbox.com"
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-        private const val TARGET_VIEWPORT_WIDTH = 1920
+        private const val TARGET_MENU_VIEWPORT_WIDTH = 1280
+        private const val TARGET_GAME_VIEWPORT_WIDTH = 1920
         private const val BACK_PRESS_EXIT_WINDOW_MS = 2_000L
-
-        private val XCLOUD_1080P_SCRIPT = """
-            (function() {
-                if (window.__xboxTv1080pInjected) return;
-                window.__xboxTv1080pInjected = true;
-
-                try {
-                    Object.defineProperty(window, 'devicePixelRatio', {
-                        get: function() { return 1; },
-                        configurable: true
-                    });
-                } catch (e) {}
-
-                var screenProps = {
-                    width: 1920,
-                    height: 1080,
-                    availWidth: 1920,
-                    availHeight: 1080
-                };
-
-                function overrideScreenProps(target) {
-                    if (!target) return;
-                    Object.keys(screenProps).forEach(function(prop) {
-                        try {
-                            Object.defineProperty(target, prop, {
-                                get: function() { return screenProps[prop]; },
-                                configurable: true
-                            });
-                        } catch (e) {}
-                    });
-                }
-
-                overrideScreenProps(window.screen);
-                if (typeof Screen !== 'undefined' && Screen.prototype) {
-                    overrideScreenProps(Screen.prototype);
-                }
-
-                var VIEWPORT_CONTENT = 'width=1920, user-scalable=no';
-                var STYLE_ID = 'xbox-tv-1080p-style';
-
-                function applyViewportAndStyle() {
-                    var head = document.head || document.getElementsByTagName('head')[0];
-                    if (!head) return;
-
-                    var meta = head.querySelector('meta[name="viewport"]');
-                    if (!meta) {
-                        meta = document.createElement('meta');
-                        meta.setAttribute('name', 'viewport');
-                        meta.setAttribute('content', VIEWPORT_CONTENT);
-                        head.appendChild(meta);
-                    } else if (meta.getAttribute('content') !== VIEWPORT_CONTENT) {
-                        meta.setAttribute('content', VIEWPORT_CONTENT);
-                    }
-
-                    if (!document.getElementById(STYLE_ID)) {
-                        var style = document.createElement('style');
-                        style.id = STYLE_ID;
-                        style.textContent =
-                            'video { ' +
-                            'width: 100vw !important; ' +
-                            'height: 100vh !important; ' +
-                            'max-width: 100vw !important; ' +
-                            'max-height: 100vh !important; ' +
-                            'object-fit: contain !important; ' +
-                            '}';
-                        head.appendChild(style);
-                    }
-                }
-
-                applyViewportAndStyle();
-
-                if (document.readyState === 'loading') {
-                    document.addEventListener('DOMContentLoaded', applyViewportAndStyle, { once: true });
-                }
-
-                var observerTarget = document.documentElement;
-                if (observerTarget && typeof MutationObserver !== 'undefined') {
-                    var observer = new MutationObserver(function() {
-                        applyViewportAndStyle();
-                    });
-                    observer.observe(observerTarget, {
-                        childList: true,
-                        subtree: true,
-                        attributes: true,
-                        attributeFilter: ['content']
-                    });
-                }
-            })();
-        """.trimIndent()
+        private const val BRIDGE_NAME = "XboxTvBridge"
     }
 }
