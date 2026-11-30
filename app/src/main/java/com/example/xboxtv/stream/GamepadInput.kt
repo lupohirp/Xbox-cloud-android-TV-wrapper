@@ -11,7 +11,8 @@ import kotlin.math.max
  * TV remotes that advertise SOURCE_GAMEPAD (e.g. "SONY TV VRC 001") are ignored.
  */
 class GamepadInput(
-    private val onGuide: () -> Unit,
+    /** Stadia Capture/Assistant (or any extra button): opens the app's streaming settings. */
+    private val onSettingsButton: () -> Unit,
     private val onChange: (GamepadFrame) -> Unit,
 ) {
 
@@ -53,17 +54,18 @@ class GamepadInput(
             KeyEvent.KEYCODE_BUTTON_THUMBR -> f.copy(rightThumb = down)
             KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_MENU -> f.copy(menu = down)
             KeyEvent.KEYCODE_BUTTON_SELECT -> f.copy(view = down)
-            KeyEvent.KEYCODE_BUTTON_MODE -> {
-                // Stadia/Xbox button opens the app menu (which can forward it to Xbox).
-                if (down && event.repeatCount == 0) onGuide()
-                return true
-            }
+            // Stadia/Xbox button = Xbox guide on the cloud console.
+            KeyEvent.KEYCODE_BUTTON_MODE -> f.copy(nexus = down)
             KeyEvent.KEYCODE_DPAD_UP -> { keyUp = down; dpad(f) }
             KeyEvent.KEYCODE_DPAD_DOWN -> { keyDown = down; dpad(f) }
             KeyEvent.KEYCODE_DPAD_LEFT -> { keyLeft = down; dpad(f) }
             KeyEvent.KEYCODE_DPAD_RIGHT -> { keyRight = down; dpad(f) }
             else -> {
-                // Stadia Capture/Assistant buttons arrive as unknown scancodes: ignore but consume.
+                // Stadia Capture/Assistant buttons arrive as BUTTON_1..16 or unknown keycodes
+                // (scancodes BTN_TRIGGER_HAPPY*): use them to open the streaming settings.
+                val extra = event.keyCode in KeyEvent.KEYCODE_BUTTON_1..KeyEvent.KEYCODE_BUTTON_16 ||
+                    event.keyCode == KeyEvent.KEYCODE_UNKNOWN
+                if (extra && down && event.repeatCount == 0) onSettingsButton()
                 return true
             }
         }

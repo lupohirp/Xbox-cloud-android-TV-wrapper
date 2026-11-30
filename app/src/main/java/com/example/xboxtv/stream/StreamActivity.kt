@@ -63,7 +63,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     private var pendingReconnect = false
 
     private val gamepad = GamepadInput(
-        onGuide = {
+        onSettingsButton = {
             runOnUiThread { if (menu.isShowing) menu.cancel() else showPauseMenu() }
         },
         onChange = { frame ->
@@ -294,7 +294,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         entries += (if (pendingReconnect) "⟳  Applica * (riconnetti stream)" else "⟳  Riconnetti stream") to { _ -> reconnect() }
         entries += "✕  Esci dallo stream" to { i -> confirmExit(i) }
 
-        val message = "Tasto Stadia: apri/chiudi questo menu · * si applica con \"Riconnetti stream\""
+        val message = "Tasto Cattura/Assistente dello Stadia o Indietro: apri/chiudi · * si applica con \"Riconnetti stream\""
         menu.show("Menu", message, entries.map { it.first }, cancelIndex = 0, initialIndex = index) { which ->
             entries.getOrNull(which)?.second?.invoke(which)
         }
@@ -385,7 +385,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
                 android.widget.Toast.makeText(this@StreamActivity, "Sessione di gioco terminata", android.widget.Toast.LENGTH_SHORT).show()
                 finish()
             } else if (peer != null) {
-                status.text = "Connessione persa.\nPremi il tasto Stadia (o Indietro) → Riconnetti stream."
+                status.text = "Connessione persa.\nPremi Indietro (o Cattura sullo Stadia) → Riconnetti stream."
             }
         }
     }

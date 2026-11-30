@@ -7,6 +7,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 /**
@@ -17,6 +18,7 @@ class OverlayMenu(private val context: Context, private val host: FrameLayout) {
 
     private var root: View? = null
     private var rows: List<TextView> = emptyList()
+    private var scroller: ScrollView? = null
     private var selected = 0
     private var onSelect: ((Int) -> Unit)? = null
     private var cancelIndex = -1
@@ -58,16 +60,27 @@ class OverlayMenu(private val context: Context, private val host: FrameLayout) {
                 setPadding(0, 12, 0, 8)
             })
         }
+        val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         rows = options.map { label ->
             TextView(context).apply {
                 text = label
-                textSize = 19f
-                setPadding(28, 18, 28, 18)
+                textSize = 18f
+                setPadding(28, 14, 28, 14)
                 setTextColor(Color.WHITE)
             }.also { tv ->
-                card.addView(tv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 10 })
+                list.addView(tv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = 6 })
             }
         }
+        // Long menus scroll and follow the selection (TV screens are only 1080 px tall).
+        val sv = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = true
+            isFocusable = false
+            addView(list)
+        }
+        val maxListHeight = (host.height.takeIf { it > 0 } ?: 1080) * 55 / 100
+        val listHeight = if (options.size > 6) maxListHeight else LinearLayout.LayoutParams.WRAP_CONTENT
+        card.addView(sv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, listHeight).apply { topMargin = 8 })
+        scroller = sv
         card.addView(TextView(context).apply {
             text = "A conferma · B annulla"
             setTextColor(Color.parseColor("#8B949E"))
@@ -87,6 +100,7 @@ class OverlayMenu(private val context: Context, private val host: FrameLayout) {
         val r = root ?: return
         host.removeView(r)
         root = null
+        scroller = null
         if (notify && cancelIndex >= 0) onSelect?.invoke(cancelIndex)
         onSelect = null
     }
@@ -128,6 +142,16 @@ class OverlayMenu(private val context: Context, private val host: FrameLayout) {
                 cornerRadius = 12f
                 setColor(Color.parseColor("#107C10"))
             } else null
+        }
+        val row = rows.getOrNull(selected) ?: return
+        val sv = scroller ?: return
+        sv.post {
+            val top = row.top - row.height
+            val bottom = row.bottom + row.height
+            when {
+                top < sv.scrollY -> sv.smoothScrollTo(0, maxOf(0, top))
+                bottom > sv.scrollY + sv.height -> sv.smoothScrollTo(0, bottom - sv.height)
+            }
         }
     }
 }
