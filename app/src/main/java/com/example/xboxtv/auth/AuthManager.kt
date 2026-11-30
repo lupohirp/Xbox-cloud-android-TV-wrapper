@@ -1,0 +1,172 @@
+package com.example.xboxtv.auth
+
+import android.util.Log
+import com.example.xboxtv.api.Http
+import com.example.xboxtv.api.optStringOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.time.Instant
+
+class NotLoggedInException : Exception("Login richiesto")
+
+/**
+ * Token chain (same as the xbox.com web app):
+ *   MSAL refresh token --(refresh_token grant)--> MSA access token
+ *   --> user.auth.xboxlive.com (user token)
+ *   --> xsts.auth.xboxlive.com (XSTS for a relying party)
+ *   --> {offering}.gssv-play-prod.xboxlive.com/v2/login/user (gsToken for xCloud)
+ *
+ * The refresh token, client_id and scopes are captured once from the WebView login.
+ */
+class AuthManager(private val store: TokenStore, private val client: OkHttpClient) {
+
+    private val mutex = Mutex()
+
+    fun isLoggedIn() = store.isLoggedIn()
+
+    suspend fun gssv(forceRefresh: Boolean = false): TokenStore.Gssv = mutex.withLock {
+        val cached = store.gssv
+        if (!forceRefresh && cached != null && cached.isValid()) return cached
+        val offering = cached?.offering ?: "xgpuweb"
+        val xsts = xsts("http://gssv.xboxlive.com/")
+        val fresh = loginGssv(xsts.token, offering)
+        store.gssv = fresh
+        fresh
+    }
+
+    suspend fun xblWeb(): TokenStore.Xsts = mutex.withLock {
+        val cached = store.xblWeb
+        if (cached != null && cached.isValid()) return cached
+        val fresh = xsts("http://xboxlive.com")
+        store.xblWeb = fresh
+        fresh
+    }
+
+    /** Long-lived MSA token sent to `/connect` when the session is ReadyToConnect. */
+    suspend fun transferToken(): String = mutex.withLock {
+        val res = msalRefresh(TRANSFER_SCOPE)
+        res.optStringOrNull("access_token") ?: throw IllegalStateException("transfer token mancante")
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    private suspend fun msalRefresh(scope: String): JSONObject {
+        val msal = store.msal ?: throw NotLoggedInException()
+        val form = mapOf(
+            "client_id" to msal.clientId,
+            "grant_type" to "refresh_token",
+            "refresh_token" to msal.refreshToken,
+            "scope" to scope,
+        ).entries.joinToString("&") { (k, v) -> "$k=${URLEncoder.encode(v, "UTF-8")}" }
+        val text = try {
+            Http.request(
+                client, msal.tokenUrl, "POST", form, Http.FORM,
+                // MSAL.js refresh tokens are SPA tokens: they must be redeemed cross-origin.
+                headers = mapOf("Origin" to msal.origin, "Referer" to "${msal.origin}/"),
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "msal refresh failed for scope=$scope: ${e.message}")
+            throw e
+        }
+        val json = Http.parseObject(text)
+        json.optStringOrNull("refresh_token")?.let { rotated ->
+            store.msal = msal.copy(refreshToken = rotated)
+        }
+        return json
+    }
+
+    private suspend fun userToken(): String {
+        val scope = store.msal?.xblScope ?: DEFAULT_XBL_SCOPE
+        val access = msalRefresh(scope).optStringOrNull("access_token")
+            ?: throw IllegalStateException("access token xboxlive mancante")
+        val body = JSONObject()
+            .put("Properties", JSONObject()
+                .put("AuthMethod", "RPS")
+                .put("SiteName", "user.auth.xboxlive.com")
+                .put("RpsTicket", "d=$access"))
+            .put("RelyingParty", "http://auth.xboxlive.com")
+            .put("TokenType", "JWT")
+        val text = Http.request(
+            client, "https://user.auth.xboxlive.com/user/authenticate", "POST", body.toString(),
+            headers = mapOf("x-xbl-contract-version" to "1", "Accept" to "application/json"),
+        )
+        return Http.parseObject(text).getString("Token")
+    }
+
+    private suspend fun xsts(relyingParty: String): TokenStore.Xsts {
+        val user = userToken()
+        val body = JSONObject()
+            .put("Properties", JSONObject()
+                .put("SandboxId", "RETAIL")
+                .put("UserTokens", JSONArray().put(user)))
+            .put("RelyingParty", relyingParty)
+            .put("TokenType", "JWT")
+        val text = Http.request(
+            client, "https://xsts.auth.xboxlive.com/xsts/authorize", "POST", body.toString(),
+            headers = mapOf("x-xbl-contract-version" to "1", "Accept" to "application/json"),
+        )
+        return parseXsts(Http.parseObject(text))
+    }
+
+    private suspend fun loginGssv(xstsToken: String, offering: String): TokenStore.Gssv {
+        val body = JSONObject().put("token", xstsToken).put("offeringId", offering)
+        val base = "https://$offering.gssv-play-prod.xboxlive.com"
+        val text = Http.request(
+            client, "$base/v2/login/user", "POST", body.toString(),
+            headers = mapOf(
+                "x-gssv-client" to "XboxComBrowser",
+                "Cache-Control" to "no-store, must-revalidate, no-cache",
+            ),
+        )
+        return parseGssv(Http.parseObject(text), offering)
+    }
+
+    companion object {
+        private const val TAG = "XboxTvAuth"
+        const val TRANSFER_SCOPE =
+            "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN"
+        const val DEFAULT_XBL_SCOPE = "xboxlive.signin openid profile offline_access"
+
+        fun parseXsts(o: JSONObject): TokenStore.Xsts {
+            val xui = o.getJSONObject("DisplayClaims").getJSONArray("xui").getJSONObject(0)
+            val exp = o.optStringOrNull("NotAfter")?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+                ?: (System.currentTimeMillis() + 3_600_000)
+            return TokenStore.Xsts(
+                token = o.getString("Token"),
+                userHash = xui.getString("uhs"),
+                expiresAtMs = exp,
+                gamertag = xui.optStringOrNull("gtg"),
+                xuid = xui.optStringOrNull("xid"),
+            )
+        }
+
+        /** Parses a `/v2/login/user` response. */
+        fun parseGssv(o: JSONObject, offeringHint: String): TokenStore.Gssv {
+            val regions = o.optJSONObject("offeringSettings")?.optJSONArray("regions") ?: JSONArray()
+            var base: String? = null
+            for (i in 0 until regions.length()) {
+                val r = regions.getJSONObject(i)
+                if (r.optBoolean("isDefault")) base = r.optStringOrNull("baseUri")
+            }
+            if (base == null && regions.length() > 0) base = regions.getJSONObject(0).optStringOrNull("baseUri")
+            val offering = when {
+                base?.contains("xgpuwebf2p") == true -> "xgpuwebf2p"
+                base?.contains("xgpuweb") == true -> "xgpuweb"
+                else -> offeringHint
+            }
+            val duration = o.optLong("durationInSeconds", 3600)
+            return TokenStore.Gssv(
+                token = o.getString("gsToken"),
+                expiresAtMs = System.currentTimeMillis() + duration * 1000,
+                offering = offering,
+                market = o.optString("market", "US"),
+                baseUri = (base ?: "https://$offering.gssv-play-prod.xboxlive.com").trimEnd('/'),
+                regionsJson = regions.toString(),
+            )
+        }
+    }
+}
