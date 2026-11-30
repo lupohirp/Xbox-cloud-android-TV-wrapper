@@ -25,20 +25,39 @@ class NotLoggedInException : Exception("Login richiesto")
 class AuthManager(private val store: TokenStore, private val client: OkHttpClient) {
 
     private val mutex = Mutex()
+    private val xblMutex = Mutex()
+    private val msalMutex = Mutex()
 
     fun isLoggedIn() = store.isLoggedIn()
 
     suspend fun gssv(forceRefresh: Boolean = false): TokenStore.Gssv = mutex.withLock {
         val cached = store.gssv
         if (!forceRefresh && cached != null && cached.isValid()) return cached
-        val offering = cached?.offering ?: "xgpuweb"
         val xsts = xsts("http://gssv.xboxlive.com/")
-        val fresh = loginGssv(xsts.token, offering)
-        store.gssv = fresh
-        fresh
+        // Game Pass accounts use "xgpuweb"; free-with-ads accounts use "xgpuwebf2p".
+        val offerings = listOfNotNull(cached?.offering, "xgpuweb", "xgpuwebf2p").distinct()
+        var lastError: Exception? = null
+        for (offering in offerings) {
+            try {
+                val fresh = loginGssv(xsts.token, offering)
+                store.gssv = fresh
+                Log.i(TAG, "gssv login ok offering=$offering")
+                return fresh
+            } catch (e: Exception) {
+                Log.w(TAG, "gssv login failed offering=$offering: ${e.message}")
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("login xCloud fallito")
     }
 
-    suspend fun xblWeb(): TokenStore.Xsts = mutex.withLock {
+    /** Validates freshly captured MSAL credentials by minting all derived tokens. */
+    suspend fun bootstrap() {
+        gssv(forceRefresh = true)
+        runCatching { xblWeb() }
+    }
+
+    suspend fun xblWeb(): TokenStore.Xsts = xblMutex.withLock {
         val cached = store.xblWeb
         if (cached != null && cached.isValid()) return cached
         val fresh = xsts("http://xboxlive.com")
@@ -47,14 +66,17 @@ class AuthManager(private val store: TokenStore, private val client: OkHttpClien
     }
 
     /** Long-lived MSA token sent to `/connect` when the session is ReadyToConnect. */
-    suspend fun transferToken(): String = mutex.withLock {
+    suspend fun transferToken(): String {
         val res = msalRefresh(TRANSFER_SCOPE)
-        res.optStringOrNull("access_token") ?: throw IllegalStateException("transfer token mancante")
+        return res.optStringOrNull("access_token") ?: throw IllegalStateException("transfer token mancante")
     }
 
     // ---------------------------------------------------------------------------------------
 
-    private suspend fun msalRefresh(scope: String): JSONObject {
+    /** Serialized: MSAL rotates the refresh token on every redemption. */
+    private suspend fun msalRefresh(scope: String): JSONObject = msalMutex.withLock { msalRefreshLocked(scope) }
+
+    private suspend fun msalRefreshLocked(scope: String): JSONObject {
         val msal = store.msal ?: throw NotLoggedInException()
         val form = mapOf(
             "client_id" to msal.clientId,

@@ -9,19 +9,32 @@
   var bridge = window.XboxTvAuth;
   if (!bridge) return;
 
-  // Force MSAL.js to redeem its refresh token on this page load (otherwise it may only use
-  // cached access tokens and we would never see a refresh_token).
-  try {
-    [window.localStorage, window.sessionStorage].forEach(function (st) {
-      if (!st) return;
-      var drop = [];
-      for (var i = 0; i < st.length; i++) {
-        var k = st.key(i);
-        if (k && /accesstoken/i.test(k)) drop.push(k);
+  // MSAL.js keeps its cache in localStorage (msal.token.keys.<clientId> -> entries).
+  // Report the refresh token as soon as it exists (after sign-in or from a previous session).
+  var lastReported = '';
+  function scanMsalCache() {
+    try {
+      var ls = window.localStorage;
+      for (var i = 0; i < ls.length; i++) {
+        var key = ls.key(i);
+        if (!key || key.indexOf('msal.token.keys.') !== 0) continue;
+        var clientId = key.substring('msal.token.keys.'.length);
+        var idx = JSON.parse(ls.getItem(key) || '{}');
+        var rtKeys = idx.refreshToken || [];
+        for (var j = 0; j < rtKeys.length; j++) {
+          var entry = JSON.parse(ls.getItem(rtKeys[j]) || 'null');
+          if (!entry || !entry.secret) continue;
+          var realm = (entry.homeAccountId || '').split('.')[1] || 'consumers';
+          if (entry.secret === lastReported) return;
+          lastReported = entry.secret;
+          bridge.onMsalCache(clientId, entry.secret, entry.environment || 'login.windows.net', realm, location.origin);
+          return;
+        }
       }
-      drop.forEach(function (k) { st.removeItem(k); });
-    });
-  } catch (e) {}
+    } catch (e) {}
+  }
+  setInterval(scanMsalCache, 1500);
+  scanMsalCache();
 
   function bodyToString(body) {
     if (body == null) return '';

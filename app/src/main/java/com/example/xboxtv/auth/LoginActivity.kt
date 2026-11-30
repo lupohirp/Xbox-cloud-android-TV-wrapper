@@ -16,7 +16,9 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewCompat
+import kotlinx.coroutines.launch
 import androidx.webkit.WebViewFeature
 import com.example.xboxtv.XboxTvApp
 import com.example.xboxtv.api.optStringOrNull
@@ -146,15 +148,53 @@ class LoginActivity : AppCompatActivity() {
             if (i <= 0) null else Uri.decode(it.substring(0, i)) to Uri.decode(it.substring(i + 1).replace('+', ' '))
         }.toMap()
 
+    private var bootstrapping = false
+
+    /** MSAL.js cache entry found in localStorage: mint gssv/XSTS natively and continue. */
+    private fun onMsalCache(clientId: String, refreshToken: String, realm: String, origin: String) {
+        if (finished || bootstrapping) return
+        val store = XboxTvApp.instance.tokenStore
+        val tenant = if (realm.isBlank() || realm == MSA_CONSUMERS_TENANT) "consumers" else realm
+        store.msal = TokenStore.Msal(
+            tokenUrl = "https://login.microsoftonline.com/$tenant/oauth2/v2.0/token",
+            clientId = clientId,
+            refreshToken = refreshToken,
+            xblScope = store.msal?.xblScope ?: "xboxlive.signin openid profile offline_access",
+            origin = origin,
+        )
+        bootstrapping = true
+        banner.text = "Account trovato, collegamento a Xbox Cloud Gaming…"
+        lifecycleScope.launch {
+            try {
+                XboxTvApp.instance.auth.bootstrap()
+                Log.i(TAG, "bootstrap ok, offering=${store.gssv?.offering}")
+                finished = true
+                banner.text = "Accesso completato ✓"
+                startActivity(Intent(this@LoginActivity, HomeActivity::class.java))
+                finish()
+            } catch (e: Exception) {
+                Log.w(TAG, "bootstrap failed: ${e.message}")
+                banner.text = "Accedi con il tuo account Microsoft (${e.message?.take(80)})"
+                bootstrapping = false
+            }
+        }
+    }
+
     private inner class Bridge {
         @JavascriptInterface
         fun onCapture(kind: String, url: String, reqBody: String, respText: String, origin: String) {
             runOnUiThread { onCaptured(kind, url, reqBody, respText, origin) }
         }
+
+        @JavascriptInterface
+        fun onMsalCache(clientId: String, refreshToken: String, environment: String, realm: String, origin: String) {
+            runOnUiThread { this@LoginActivity.onMsalCache(clientId, refreshToken, realm, origin) }
+        }
     }
 
     companion object {
         private const val TAG = "XboxTvAuth"
+        private const val MSA_CONSUMERS_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
