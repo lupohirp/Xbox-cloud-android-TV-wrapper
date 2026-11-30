@@ -10,7 +10,10 @@ import kotlin.math.max
  * Converts Android gamepad KeyEvents/MotionEvents into a [GamepadFrame].
  * TV remotes that advertise SOURCE_GAMEPAD (e.g. "SONY TV VRC 001") are ignored.
  */
-class GamepadInput(private val onChange: (GamepadFrame) -> Unit) {
+class GamepadInput(
+    private val onGuide: () -> Unit,
+    private val onChange: (GamepadFrame) -> Unit,
+) {
 
     private var frame = GamepadFrame()
     private var hatUp = false; private var hatDown = false; private var hatLeft = false; private var hatRight = false
@@ -50,7 +53,11 @@ class GamepadInput(private val onChange: (GamepadFrame) -> Unit) {
             KeyEvent.KEYCODE_BUTTON_THUMBR -> f.copy(rightThumb = down)
             KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_MENU -> f.copy(menu = down)
             KeyEvent.KEYCODE_BUTTON_SELECT -> f.copy(view = down)
-            KeyEvent.KEYCODE_BUTTON_MODE -> f.copy(nexus = down)
+            KeyEvent.KEYCODE_BUTTON_MODE -> {
+                // Stadia/Xbox button opens the app menu (which can forward it to Xbox).
+                if (down && event.repeatCount == 0) onGuide()
+                return true
+            }
             KeyEvent.KEYCODE_DPAD_UP -> { keyUp = down; dpad(f) }
             KeyEvent.KEYCODE_DPAD_DOWN -> { keyDown = down; dpad(f) }
             KeyEvent.KEYCODE_DPAD_LEFT -> { keyLeft = down; dpad(f) }

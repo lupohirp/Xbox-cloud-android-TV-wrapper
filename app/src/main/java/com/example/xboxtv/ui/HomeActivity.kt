@@ -417,7 +417,7 @@ private fun SettingsScreen(onLogout: () -> Unit) {
         item { Spacer(Modifier.height(16.dp)) }
         item { row("Esci dall'account Microsoft", "", onClick = onLogout) }
         item {
-            Text("Durante il gioco: Indietro sul telecomando o View+Menu sul controller per il menu di pausa.",
+            Text("Durante il gioco: tasto Stadia/Xbox del controller o Indietro sul telecomando per il menu con le impostazioni video.",
                 color = Color(0xFF9AA4B2), fontSize = 13.sp, modifier = Modifier.padding(top = 16.dp))
         }
     }

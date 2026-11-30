@@ -61,15 +61,22 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     /** Settings that only apply after reconnecting the WebRTC peer. */
     private var pendingReconnect = false
 
-    private val gamepad = GamepadInput { frame ->
-        runOnUiThread {
-            if (menu.isShowing) {
-                menu.onGamepad(frame)
-            } else {
-                peer?.updateGamepad(frame)
-                if (frame.view && frame.menu) showPauseMenu()
+    private val gamepad = GamepadInput(
+        onGuide = {
+            runOnUiThread { if (menu.isShowing) menu.cancel() else showPauseMenu() }
+        },
+        onChange = { frame ->
+            runOnUiThread {
+                if (menu.isShowing) menu.onGamepad(frame) else peer?.updateGamepad(frame)
             }
-        }
+        },
+    )
+
+    /** Sends a short Xbox (Nexus) button press to the cloud console. */
+    private fun pressXboxGuide() {
+        val p = peer ?: return
+        p.updateGamepad(GamepadFrame(nexus = true))
+        renderer.postDelayed({ p.updateGamepad(GamepadFrame()) }, 150)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -255,52 +262,45 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         peer?.updateGamepad(GamepadFrame())
         val bitrate = if (settings.maxBitrateKbps == 0) "Auto" else "${settings.maxBitrateKbps / 1000} Mbps"
         val star = " *"
-        val options = listOf(
-            "▶  Continua a giocare",
-            "Nitidezza: ${if (settings.sharpness == 0) "OFF" else "${settings.sharpness}/10"}",
-            "Statistiche: ${onOff(settings.showStats)}",
-            "Vibrazione: ${onOff(settings.vibration)}",
-            "Video: ${if (fillScreen) "riempi schermo" else "adatta allo schermo"}",
-            "Risoluzione: ${settings.resolution.label}$star",
-            "Codec: ${settings.codecProfile.label}$star",
-            "Bitrate massimo: $bitrate$star",
-            if (pendingReconnect) "⟳  Applica * (riconnetti stream)" else "⟳  Riconnetti stream",
-            "✕  Esci dal gioco",
-        )
-        val message = "* si applica con \"Riconnetti stream\" (il gioco resta aperto)"
-        menu.show("Menu", message, options, cancelIndex = 0, initialIndex = index) { which ->
-            when (which) {
-                1 -> {
-                    settings.sharpness = if (settings.sharpness >= 10) 0 else (settings.sharpness / 2 + 1) * 2
-                    sharpen.strength = settings.sharpness / 10f
-                    showPauseMenu(which)
-                }
-                2 -> { settings.showStats = !settings.showStats; showPauseMenu(which) }
-                3 -> { settings.vibration = !settings.vibration; showPauseMenu(which) }
-                4 -> { fillScreen = !fillScreen; applyScaling(); showPauseMenu(which) }
-                5 -> {
-                    settings.resolution = AppSettings.Resolution.entries[(settings.resolution.ordinal + 1) % AppSettings.Resolution.entries.size]
-                    pendingReconnect = true; showPauseMenu(which)
-                }
-                6 -> {
-                    settings.codecProfile = AppSettings.CodecProfile.entries[(settings.codecProfile.ordinal + 1) % AppSettings.CodecProfile.entries.size]
-                    pendingReconnect = true; showPauseMenu(which)
-                }
-                7 -> {
-                    val opts = listOf(0, 8000, 12000, 15000, 20000, 30000)
-                    settings.maxBitrateKbps = opts[(opts.indexOf(settings.maxBitrateKbps).coerceAtLeast(0) + 1) % opts.size]
-                    pendingReconnect = true; showPauseMenu(which)
-                }
-                8 -> reconnect()
-                9 -> confirmExit()
-                else -> {}
-            }
+        // Each entry: label + action. Actions that change a value re-open the menu on the same row.
+        val entries = ArrayList<Pair<String, (Int) -> Unit>>()
+        entries += "▶  Continua a giocare" to { _ -> }
+        entries += "Ⓧ  Guida Xbox (menu di sistema)" to { _ -> pressXboxGuide() }
+        entries += "Nitidezza: ${if (settings.sharpness == 0) "OFF" else "${settings.sharpness}/10"}" to { i ->
+            settings.sharpness = if (settings.sharpness >= 10) 0 else (settings.sharpness / 2 + 1) * 2
+            sharpen.strength = settings.sharpness / 10f
+            showPauseMenu(i)
+        }
+        entries += "Statistiche: ${onOff(settings.showStats)}" to { i -> settings.showStats = !settings.showStats; showPauseMenu(i) }
+        entries += "Vibrazione: ${onOff(settings.vibration)}" to { i -> settings.vibration = !settings.vibration; showPauseMenu(i) }
+        entries += "Video: ${if (fillScreen) "riempi schermo" else "adatta allo schermo"}" to { i ->
+            fillScreen = !fillScreen; applyScaling(); showPauseMenu(i)
+        }
+        entries += "Risoluzione: ${settings.resolution.label}$star" to { i ->
+            settings.resolution = AppSettings.Resolution.entries[(settings.resolution.ordinal + 1) % AppSettings.Resolution.entries.size]
+            pendingReconnect = true; showPauseMenu(i)
+        }
+        entries += "Codec: ${settings.codecProfile.label}$star" to { i ->
+            settings.codecProfile = AppSettings.CodecProfile.entries[(settings.codecProfile.ordinal + 1) % AppSettings.CodecProfile.entries.size]
+            pendingReconnect = true; showPauseMenu(i)
+        }
+        entries += "Bitrate massimo: $bitrate$star" to { i ->
+            val opts = listOf(0, 8000, 12000, 15000, 20000, 30000)
+            settings.maxBitrateKbps = opts[(opts.indexOf(settings.maxBitrateKbps).coerceAtLeast(0) + 1) % opts.size]
+            pendingReconnect = true; showPauseMenu(i)
+        }
+        entries += (if (pendingReconnect) "⟳  Applica * (riconnetti stream)" else "⟳  Riconnetti stream") to { _ -> reconnect() }
+        entries += "✕  Esci dal gioco" to { i -> confirmExit(i) }
+
+        val message = "Tasto Stadia: apri/chiudi questo menu · * si applica con \"Riconnetti stream\""
+        menu.show("Menu", message, entries.map { it.first }, cancelIndex = 0, initialIndex = index) { which ->
+            entries.getOrNull(which)?.second?.invoke(which)
         }
     }
 
-    private fun confirmExit() {
+    private fun confirmExit(returnIndex: Int) {
         menu.show("Uscire dal gioco?", "La sessione cloud verrà chiusa.", listOf("Esci", "Annulla"), cancelIndex = 1) { which ->
-            if (which == 0) finish() else showPauseMenu(9)
+            if (which == 0) finish() else showPauseMenu(returnIndex)
         }
     }
 
@@ -374,7 +374,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
                 android.widget.Toast.makeText(this@StreamActivity, "Sessione di gioco terminata", android.widget.Toast.LENGTH_SHORT).show()
                 finish()
             } else if (peer != null) {
-                status.text = "Connessione persa.\nApri il menu (Indietro / View+Menu) → Riconnetti stream."
+                status.text = "Connessione persa.\nPremi il tasto Stadia (o Indietro) → Riconnetti stream."
             }
         }
     }
