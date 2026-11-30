@@ -1,6 +1,5 @@
 package com.example.xboxtv.stream
 
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -11,6 +10,7 @@ import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -22,7 +22,9 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.xboxtv.XboxTvApp
 import com.example.xboxtv.api.GssvApi
+import com.example.xboxtv.api.Http
 import com.example.xboxtv.api.QueueInfo
+import com.example.xboxtv.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,20 +43,31 @@ import kotlin.math.roundToInt
 class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
 
     private val app get() = XboxTvApp.instance
+    private val settings: AppSettings get() = app.settings
     private lateinit var renderer: SurfaceViewRenderer
     private lateinit var status: TextView
     private lateinit var statsView: TextView
+    private lateinit var menu: OverlayMenu
     private val eglBase: EglBase = EglBase.create()
-    private var peer: XcloudPeer? = null
+    @Volatile private var peer: XcloudPeer? = null
     private lateinit var gssv: GssvApi
     private var keepAliveJob: Job? = null
     private var statsJob: Job? = null
     private var firstFrame = false
     private var lastPadDeviceId = -1
-    private var exitDialog: AlertDialog? = null
+    private var fillScreen = false
+    /** Settings that only apply after reconnecting the WebRTC peer. */
+    private var pendingReconnect = false
+
     private val gamepad = GamepadInput { frame ->
-        peer?.updateGamepad(frame)
-        if (frame.view && frame.menu) runOnUiThread { showExitDialog() }
+        runOnUiThread {
+            if (menu.isShowing) {
+                menu.onGamepad(frame)
+            } else {
+                peer?.updateGamepad(frame)
+                if (frame.view && frame.menu) showPauseMenu()
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,12 +93,13 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
             textSize = 12f
             typeface = android.graphics.Typeface.MONOSPACE
             setPadding(16, 6, 16, 6)
-            visibility = android.view.View.GONE
+            visibility = View.GONE
         }
         root.addView(renderer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
         root.addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(statsView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = 8 })
         setContentView(root)
+        menu = OverlayMenu(this, root)
 
         renderer.init(eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
             override fun onFirstFrameRendered() {
@@ -98,27 +112,26 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
                 Log.i(TAG, "video ${w}x$h")
             }
         })
-        renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+        applyScaling()
         renderer.setEnableHardwareScaler(true)
 
         val titleId = intent.getStringExtra(EXTRA_TITLE_ID) ?: return finish()
         val name = intent.getStringExtra(EXTRA_TITLE_NAME) ?: titleId
         status.text = "Avvio di $name…"
-        gssv = GssvApi(com.example.xboxtv.api.Http.client, app.auth, app.settings)
+        gssv = GssvApi(Http.client, app.auth, settings)
         lifecycleScope.launch { start(titleId) }
+    }
+
+    private fun applyScaling() {
+        renderer.setScalingType(
+            if (fillScreen) RendererCommon.ScalingType.SCALE_ASPECT_FILL else RendererCommon.ScalingType.SCALE_ASPECT_FIT
+        )
     }
 
     private suspend fun start(titleId: String) {
         try {
             gssv.startSession(titleId) { q -> runOnUiThread { status.text = queueText(q) } }
-            status.text = "Connessione allo stream…"
-            val p = XcloudPeer(this, eglBase, app.settings, this)
-            peer = p
-            val offer = p.createOffer()
-            val answer = gssv.exchangeSdp(offer)
-            p.setRemoteAnswer(answer)
-            val remote = gssv.exchangeIce(p.localCandidatesJson())
-            p.addRemoteCandidates(remote)
+            connectPeer()
             keepAliveJob = lifecycleScope.launch {
                 while (isActive) {
                     delay(gssv.keepAliveSeconds * 1000L)
@@ -129,6 +142,35 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         } catch (e: Exception) {
             Log.e(TAG, "stream start failed", e)
             status.text = "Impossibile avviare lo stream:\n${e.message}\n\nPremi Indietro per tornare."
+        }
+    }
+
+    /** (Re)creates the WebRTC peer on the current cloud session. */
+    private suspend fun connectPeer() {
+        status.text = "Connessione allo stream…"
+        firstFrame = false
+        val p = XcloudPeer(this, eglBase, settings, this)
+        peer = p
+        val offer = p.createOffer()
+        val answer = gssv.exchangeSdp(offer)
+        p.setRemoteAnswer(answer)
+        val remote = gssv.exchangeIce(p.localCandidatesJson())
+        p.addRemoteCandidates(remote)
+    }
+
+    private fun reconnect() {
+        pendingReconnect = false
+        val old = peer
+        peer = null
+        old?.close()
+        lifecycleScope.launch {
+            try {
+                status.text = "Riconnessione con le nuove impostazioni…"
+                connectPeer()
+            } catch (e: Exception) {
+                Log.e(TAG, "reconnect failed", e)
+                status.text = "Riconnessione fallita:\n${e.message}\n\nPremi Indietro per tornare."
+            }
         }
     }
 
@@ -151,14 +193,13 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
             var prevTs = 0.0
             var prevDecode = 0.0
             var prevFrames = 0L
+            var prevDropped = 0L
             while (isActive) {
                 delay(1000)
-                if (!app.settings.showStats) {
-                    statsView.visibility = android.view.View.GONE
-                    continue
-                }
-                peer?.stats { report ->
-                    var res = "--"; var fps = "--"; var mbps = "--"; var dec = "--"; var rtt = "--"; var lost = "--"
+                val p = peer
+                if (p == null) { prevTs = 0.0; continue }
+                p.stats { report ->
+                    var res = "--"; var fps = "--"; var mbps = "--"; var dec = "--"; var rtt = "--"; var lost = "--"; var dropped = "--"
                     report.statsMap.values.forEach { s ->
                         val m = s.members
                         if (s.type == "inbound-rtp" && m["kind"] == "video") {
@@ -167,23 +208,83 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
                             (m["framesPerSecond"] as? Number)?.let { fps = it.toDouble().roundToInt().toString() }
                             val bytes = (m["bytesReceived"] as? Number)?.toLong() ?: 0L
                             val ts = s.timestampUs / 1000.0
-                            if (prevTs > 0 && ts > prevTs) mbps = String.format(Locale.US, "%.1f", (bytes - prevBytes) * 8 / ((ts - prevTs) * 1000))
+                            if (prevTs > 0 && ts > prevTs && bytes >= prevBytes) {
+                                mbps = String.format(Locale.US, "%.1f", (bytes - prevBytes) * 8 / ((ts - prevTs) * 1000))
+                            }
                             val decodeTotal = (m["totalDecodeTime"] as? Number)?.toDouble() ?: 0.0
                             val frames = (m["framesDecoded"] as? Number)?.toLong() ?: 0L
-                            if (frames > prevFrames && prevFrames > 0) dec = String.format(Locale.US, "%.1f", (decodeTotal - prevDecode) * 1000 / (frames - prevFrames))
+                            if (frames > prevFrames && prevFrames > 0) {
+                                dec = String.format(Locale.US, "%.1f", (decodeTotal - prevDecode) * 1000 / (frames - prevFrames))
+                            }
                             lost = ((m["packetsLost"] as? Number)?.toLong() ?: 0L).toString()
-                            prevBytes = bytes; prevTs = ts; prevDecode = decodeTotal; prevFrames = frames
+                            val dr = (m["framesDropped"] as? Number)?.toLong() ?: 0L
+                            dropped = (dr - prevDropped).coerceAtLeast(0).toString()
+                            prevBytes = bytes; prevTs = ts; prevDecode = decodeTotal; prevFrames = frames; prevDropped = dr
                         } else if (s.type == "candidate-pair" && m["state"] == "succeeded") {
                             (m["currentRoundTripTime"] as? Number)?.let { rtt = (it.toDouble() * 1000).roundToInt().toString() }
                         }
                     }
-                    val line = "RIS $res · FPS $fps · $mbps Mbps · DECODE $dec ms · PING $rtt ms · PERSI $lost"
+                    val line = "RIS $res · FPS $fps · $mbps Mbps · DECODE $dec ms · PING $rtt ms · PERSI $lost · SCARTATI $dropped"
+                    Log.i(STATS_TAG, line)
                     runOnUiThread {
-                        statsView.visibility = android.view.View.VISIBLE
+                        statsView.visibility = if (settings.showStats) View.VISIBLE else View.GONE
                         statsView.text = line
                     }
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ pause / settings menu
+
+    private fun onOff(b: Boolean) = if (b) "ON" else "OFF"
+
+    private fun showPauseMenu(index: Int = 0) {
+        if (isFinishing) return
+        gamepad.reset()
+        peer?.updateGamepad(GamepadFrame())
+        val bitrate = if (settings.maxBitrateKbps == 0) "Auto" else "${settings.maxBitrateKbps / 1000} Mbps"
+        val star = " *"
+        val options = listOf(
+            "▶  Continua a giocare",
+            "Statistiche: ${onOff(settings.showStats)}",
+            "Vibrazione: ${onOff(settings.vibration)}",
+            "Video: ${if (fillScreen) "riempi schermo" else "adatta allo schermo"}",
+            "Risoluzione: ${settings.resolution.label}$star",
+            "Codec: ${settings.codecProfile.label}$star",
+            "Bitrate massimo: $bitrate$star",
+            if (pendingReconnect) "⟳  Applica * (riconnetti stream)" else "⟳  Riconnetti stream",
+            "✕  Esci dal gioco",
+        )
+        val message = "* si applica con \"Riconnetti stream\" (il gioco resta aperto)"
+        menu.show("Menu", message, options, cancelIndex = 0, initialIndex = index) { which ->
+            when (which) {
+                1 -> { settings.showStats = !settings.showStats; showPauseMenu(which) }
+                2 -> { settings.vibration = !settings.vibration; showPauseMenu(which) }
+                3 -> { fillScreen = !fillScreen; applyScaling(); showPauseMenu(which) }
+                4 -> {
+                    settings.resolution = AppSettings.Resolution.entries[(settings.resolution.ordinal + 1) % AppSettings.Resolution.entries.size]
+                    pendingReconnect = true; showPauseMenu(which)
+                }
+                5 -> {
+                    settings.codecProfile = AppSettings.CodecProfile.entries[(settings.codecProfile.ordinal + 1) % AppSettings.CodecProfile.entries.size]
+                    pendingReconnect = true; showPauseMenu(which)
+                }
+                6 -> {
+                    val opts = listOf(0, 8000, 12000, 15000, 20000, 30000)
+                    settings.maxBitrateKbps = opts[(opts.indexOf(settings.maxBitrateKbps).coerceAtLeast(0) + 1) % opts.size]
+                    pendingReconnect = true; showPauseMenu(which)
+                }
+                7 -> reconnect()
+                8 -> confirmExit()
+                else -> {}
+            }
+        }
+    }
+
+    private fun confirmExit() {
+        menu.show("Uscire dal gioco?", "La sessione cloud verrà chiusa.", listOf("Esci", "Annulla"), cancelIndex = 1) { which ->
+            if (which == 0) finish() else showPauseMenu(8)
         }
     }
 
@@ -192,12 +293,22 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (gamepad.isGamepad(event.device)) {
             lastPadDeviceId = event.deviceId
-            if (exitDialog?.isShowing == true) return super.dispatchKeyEvent(event)
             return gamepad.onKey(event)
         }
         // TV remote
+        if (menu.isShowing) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> menu.move(-1)
+                    KeyEvent.KEYCODE_DPAD_DOWN -> menu.move(1)
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> menu.confirm()
+                    KeyEvent.KEYCODE_BACK -> menu.cancel()
+                }
+            }
+            return true
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_MENU) {
-            if (event.action == KeyEvent.ACTION_UP) showExitDialog()
+            if (event.action == KeyEvent.ACTION_UP) showPauseMenu()
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -206,25 +317,9 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (gamepad.isGamepad(ev.device)) {
             lastPadDeviceId = ev.deviceId
-            if (exitDialog?.isShowing == true) return super.dispatchGenericMotionEvent(ev)
             return gamepad.onMotion(ev)
         }
         return super.dispatchGenericMotionEvent(ev)
-    }
-
-    private fun showExitDialog() {
-        if (exitDialog?.isShowing == true || isFinishing) return
-        gamepad.reset()
-        val stats = if (app.settings.showStats) "Nascondi statistiche" else "Mostra statistiche"
-        exitDialog = AlertDialog.Builder(this)
-            .setTitle("Stream in pausa")
-            .setItems(arrayOf("Continua a giocare", stats, "Esci dal gioco")) { _, which ->
-                when (which) {
-                    1 -> app.settings.showStats = !app.settings.showStats
-                    2 -> finish()
-                }
-            }
-            .show()
     }
 
     // ------------------------------------------------------------------ XcloudPeer.Listener
@@ -237,7 +332,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         runOnUiThread {
             when (state) {
                 PeerConnection.PeerConnectionState.CONNECTED -> if (!firstFrame) status.text = "Connesso, attendo il video…"
-                PeerConnection.PeerConnectionState.FAILED -> status.text = "Connessione persa.\nPremi Indietro per tornare."
+                PeerConnection.PeerConnectionState.FAILED -> status.text = "Connessione persa.\nApri il menu (Indietro) → Riconnetti stream."
                 PeerConnection.PeerConnectionState.DISCONNECTED -> status.text = "Connessione instabile…"
                 else -> {}
             }
@@ -245,7 +340,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     }
 
     override fun onRumble(left: Float, right: Float, durationMs: Int) {
-        if (!app.settings.vibration || durationMs <= 0) return
+        if (!settings.vibration || durationMs <= 0) return
         val dev = InputDevice.getDevice(lastPadDeviceId) ?: return
         val amp = (maxOf(left, right) * 255).roundToInt().coerceIn(0, 255)
         if (amp == 0) return
@@ -254,16 +349,12 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         }
     }
 
+    /** Xbox system dialogs (e.g. "quit game?") rendered in our overlay menu. */
     override fun onMessageDialog(title: String, text: String, buttons: List<String>, cancelIndex: Int, complete: (Int) -> Unit) {
         runOnUiThread {
-            var done = false
+            gamepad.reset()
             val labels = buttons.ifEmpty { listOf("OK") }
-            AlertDialog.Builder(this)
-                .setTitle(title)
-                .setMessage(text)
-                .setItems(labels.toTypedArray()) { _, which -> if (!done) { done = true; complete(which) } }
-                .setOnDismissListener { if (!done) { done = true; complete(cancelIndex) } }
-                .show()
+            menu.show(title.ifBlank { "Xbox" }, text, labels, cancelIndex.coerceIn(0, labels.size - 1)) { which -> complete(which) }
         }
     }
 
@@ -286,6 +377,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
 
     companion object {
         private const val TAG = "XboxTvStream"
+        private const val STATS_TAG = "XboxTvStats"
         const val EXTRA_TITLE_ID = "titleId"
         const val EXTRA_TITLE_NAME = "titleName"
 
