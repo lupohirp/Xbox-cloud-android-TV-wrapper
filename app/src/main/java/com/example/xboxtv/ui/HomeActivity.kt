@@ -366,6 +366,7 @@ private fun SettingsScreen(onLogout: () -> Unit) {
     var bitrate by remember { mutableStateOf(s.maxBitrateKbps) }
     var stats by remember { mutableStateOf(s.showStats) }
     var vib by remember { mutableStateOf(s.vibration) }
+    var sharp by remember { mutableStateOf(s.sharpness) }
     val first = remember { FocusRequester() }
     @Composable
     fun row(label: String, value: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
@@ -403,6 +404,12 @@ private fun SettingsScreen(onLogout: () -> Unit) {
             row("Bitrate massimo", if (bitrate == 0) "Automatico" else "${bitrate / 1000} Mbps") {
                 bitrate = opts[(opts.indexOf(bitrate).coerceAtLeast(0) + 1) % opts.size]
                 s.maxBitrateKbps = bitrate
+            }
+        }
+        item {
+            row("Nitidezza video", if (sharp == 0) "OFF" else "$sharp/10") {
+                sharp = if (sharp >= 10) 0 else (sharp / 2 + 1) * 2
+                s.sharpness = sharp
             }
         }
         item { row("Statistiche durante il gioco", if (stats) "ON" else "OFF") { stats = !stats; s.showStats = stats } }

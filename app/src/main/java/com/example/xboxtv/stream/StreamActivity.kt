@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import org.webrtc.EglBase
 import org.webrtc.PeerConnection
 import org.webrtc.RendererCommon
+import org.webrtc.SharpenDrawer
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 import java.util.Locale
@@ -49,6 +50,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     private lateinit var statsView: TextView
     private lateinit var menu: OverlayMenu
     private val eglBase: EglBase = EglBase.create()
+    private val sharpen = SharpenDrawer()
     @Volatile private var peer: XcloudPeer? = null
     private lateinit var gssv: GssvApi
     private var keepAliveJob: Job? = null
@@ -101,6 +103,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         setContentView(root)
         menu = OverlayMenu(this, root)
 
+        sharpen.strength = settings.sharpness / 10f
         renderer.init(eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
             override fun onFirstFrameRendered() {
                 runOnUiThread {
@@ -111,7 +114,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
             override fun onFrameResolutionChanged(w: Int, h: Int, rotation: Int) {
                 Log.i(TAG, "video ${w}x$h")
             }
-        })
+        }, EglBase.CONFIG_PLAIN, sharpen)
         applyScaling()
         renderer.setEnableHardwareScaler(true)
 
@@ -247,6 +250,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         val star = " *"
         val options = listOf(
             "▶  Continua a giocare",
+            "Nitidezza: ${if (settings.sharpness == 0) "OFF" else "${settings.sharpness}/10"}",
             "Statistiche: ${onOff(settings.showStats)}",
             "Vibrazione: ${onOff(settings.vibration)}",
             "Video: ${if (fillScreen) "riempi schermo" else "adatta allo schermo"}",
@@ -259,24 +263,29 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         val message = "* si applica con \"Riconnetti stream\" (il gioco resta aperto)"
         menu.show("Menu", message, options, cancelIndex = 0, initialIndex = index) { which ->
             when (which) {
-                1 -> { settings.showStats = !settings.showStats; showPauseMenu(which) }
-                2 -> { settings.vibration = !settings.vibration; showPauseMenu(which) }
-                3 -> { fillScreen = !fillScreen; applyScaling(); showPauseMenu(which) }
-                4 -> {
+                1 -> {
+                    settings.sharpness = if (settings.sharpness >= 10) 0 else (settings.sharpness / 2 + 1) * 2
+                    sharpen.strength = settings.sharpness / 10f
+                    showPauseMenu(which)
+                }
+                2 -> { settings.showStats = !settings.showStats; showPauseMenu(which) }
+                3 -> { settings.vibration = !settings.vibration; showPauseMenu(which) }
+                4 -> { fillScreen = !fillScreen; applyScaling(); showPauseMenu(which) }
+                5 -> {
                     settings.resolution = AppSettings.Resolution.entries[(settings.resolution.ordinal + 1) % AppSettings.Resolution.entries.size]
                     pendingReconnect = true; showPauseMenu(which)
                 }
-                5 -> {
+                6 -> {
                     settings.codecProfile = AppSettings.CodecProfile.entries[(settings.codecProfile.ordinal + 1) % AppSettings.CodecProfile.entries.size]
                     pendingReconnect = true; showPauseMenu(which)
                 }
-                6 -> {
+                7 -> {
                     val opts = listOf(0, 8000, 12000, 15000, 20000, 30000)
                     settings.maxBitrateKbps = opts[(opts.indexOf(settings.maxBitrateKbps).coerceAtLeast(0) + 1) % opts.size]
                     pendingReconnect = true; showPauseMenu(which)
                 }
-                7 -> reconnect()
-                8 -> confirmExit()
+                8 -> reconnect()
+                9 -> confirmExit()
                 else -> {}
             }
         }
@@ -284,7 +293,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
 
     private fun confirmExit() {
         menu.show("Uscire dal gioco?", "La sessione cloud verrà chiusa.", listOf("Esci", "Annulla"), cancelIndex = 1) { which ->
-            if (which == 0) finish() else showPauseMenu(8)
+            if (which == 0) finish() else showPauseMenu(9)
         }
     }
 

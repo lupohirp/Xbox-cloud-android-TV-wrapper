@@ -32,6 +32,11 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean("showStats", false)
         set(v) = prefs.edit().putBoolean("showStats", v).apply()
 
+    /** Video sharpening 0 (off) .. 10 (max), applied live by the GL drawer. */
+    var sharpness: Int
+        get() = prefs.getInt("sharpness", 0).coerceIn(0, 10)
+        set(v) = prefs.edit().putInt("sharpness", v.coerceIn(0, 10)).apply()
+
     var vibration: Boolean
         get() = prefs.getBoolean("vibration", true)
         set(v) = prefs.edit().putBoolean("vibration", v).apply()
