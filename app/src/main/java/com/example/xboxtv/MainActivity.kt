@@ -1418,7 +1418,106 @@ class MainActivity : AppCompatActivity() {
                     setTimeout(function() { window.location.reload(); }, 400);
                 }
 
+                // ====== Invisible "gamepad disconnected" dialog watchdog ======
+                // At stream start xCloud opens /dialog/game-stream/gamepad-disconnected when its
+                // input tracker has not yet seen controller input (e.g. the Stadia pad is not yet
+                // exposed by Chromium because the user navigated with the TV remote). In this
+                // WebView the dialog never renders, but it pauses the session (title constrained,
+                // input ignored, ads frozen) and only the dialog UI could dismiss it -> deadlock.
+                // If a real controller is visible, mark it as active so xCloud closes the dialog.
+                var xcQueryClient = null;
+
+                function findXcloudQueryClient() {
+                    if (xcQueryClient) return xcQueryClient;
+                    var els = document.querySelectorAll('body *');
+                    for (var i = 0; i < els.length; i++) {
+                        var fiberKey = null;
+                        for (var k in els[i]) {
+                            if (k.indexOf('__reactFiber') === 0) { fiberKey = k; break; }
+                        }
+                        if (!fiberKey) continue;
+                        var f = els[i][fiberKey];
+                        for (var depth = 0; f && depth < 400; depth++, f = f.return) {
+                            var p = f.memoizedProps;
+                            if (!p || typeof p !== 'object') continue;
+                            for (var pk in p) {
+                                var v = p[pk];
+                                if (v && typeof v === 'object' && typeof v.getQueryCache === 'function') {
+                                    xcQueryClient = v;
+                                    return v;
+                                }
+                            }
+                        }
+                    }
+                    return null;
+                }
+
+                function findInputModality(gs) {
+                    for (var k in gs) {
+                        var v = gs[k];
+                        if (!v || typeof v !== 'object') continue;
+                        if ('isGamepadDisconnectDialogOpen' in v && v.inputModalityTracker) return v;
+                        if (typeof v.getInputModality === 'function') {
+                            try {
+                                var im = v.getInputModality();
+                                if (im && im.inputModalityTracker) return im;
+                            } catch (e) {}
+                        }
+                    }
+                    return null;
+                }
+
+                function showPressButtonHint(show) {
+                    var hint = document.getElementById('xbox-tv-press-hint');
+                    if (!show) {
+                        if (hint) hint.style.display = 'none';
+                        return;
+                    }
+                    if (!hint && document.body) {
+                        hint = document.createElement('div');
+                        hint.id = 'xbox-tv-press-hint';
+                        hint.textContent = '🎮 Premi un tasto sul controller per continuare';
+                        hint.style.cssText =
+                            'position:fixed;left:50%;bottom:12%;transform:translateX(-50%);' +
+                            'z-index:2147483641;background:rgba(16,124,16,0.92);color:#fff;' +
+                            'padding:12px 22px;border-radius:10px;font:600 20px sans-serif;' +
+                            'pointer-events:none;';
+                        document.body.appendChild(hint);
+                    }
+                    if (hint) hint.style.display = 'block';
+                }
+
+                function checkGamepadDisconnectedDialog() {
+                    try {
+                        var qc = findXcloudQueryClient();
+                        if (!qc) return;
+                        var gs = qc.getQueryData(['system', 'game-stream', 'instance']);
+                        if (!gs) return;
+                        var im = findInputModality(gs);
+                        if (!im || !im.isGamepadDisconnectDialogOpen) {
+                            showPressButtonHint(false);
+                            return;
+                        }
+                        var pads = navigator.getGamepads ? navigator.getGamepads() : [];
+                        var hasPad = false;
+                        for (var i = 0; pads && i < pads.length; i++) {
+                            if (pads[i] && pads[i].connected) { hasPad = true; break; }
+                        }
+                        if (!hasPad) {
+                            // Chromium exposes a pad only after its first button press.
+                            showPressButtonHint(true);
+                            return;
+                        }
+                        showPressButtonHint(false);
+                        im.inputModalityTracker.onLocalControllerInput();
+                        xlog('dialogo invisibile "controller disconnesso" chiuso (controller presente)');
+                    } catch (e) {
+                        xlog('watchdog dialogo gamepad errore:', e && e.message);
+                    }
+                }
+
                 function updateStatsBar() {
+                    checkGamepadDisconnectedDialog();
                     var showBar = settings.showStats && isInGame();
                     var bar = ensureStatsBar();
                     if (bar && !showBar) bar.style.display = 'none';
