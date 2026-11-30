@@ -149,7 +149,7 @@ class XcloudPeer(
     // ------------------------------------------------------------------ SDP / ICE
 
     suspend fun createOffer(): String {
-        val offer = suspendCoroutine { cont ->
+        val offer = suspendCoroutine<SessionDescription?> { cont ->
             pc.createOffer(object : SdpAdapter() {
                 override fun onCreateSuccess(sdp: SessionDescription) = cont.resume(sdp)
                 override fun onCreateFailure(error: String) = cont.resume(null)
