@@ -180,7 +180,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     return true
                 }
-                KeyEvent.ACTION_UP, KeyEvent.ACTION_CANCEL -> {
+                KeyEvent.ACTION_UP -> {
                     if (::webView.isInitialized) {
                         webView.evaluateJavascript(
                             "window.__xboxTvNexusUp && window.__xboxTvNexusUp();",
