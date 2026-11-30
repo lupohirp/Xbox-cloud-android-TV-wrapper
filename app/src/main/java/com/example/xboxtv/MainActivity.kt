@@ -516,10 +516,10 @@ class MainActivity : AppCompatActivity() {
                     console.debug = noop;
                 } catch (e) {}
 
-                var SETTINGS_KEY = 'xbox_tv_bx_settings_v2';
+                var SETTINGS_KEY = 'xbox_tv_bx_settings_v3';
                 var DEFAULT_SETTINGS = {
                     playerType: 'video',
-                    sharpness: 2,
+                    sharpness: 0,
                     maxFps: 60,
                     contrast: 100,
                     saturation: 100,
@@ -527,7 +527,7 @@ class MainActivity : AppCompatActivity() {
                     resolution: '1080p',
                     codecProfile: 'high',
                     maxBitrate: 20000,
-                    showStats: false,
+                    showStats: true,
                     fastUi: true
                 };
 
@@ -624,9 +624,6 @@ class MainActivity : AppCompatActivity() {
                     var nativeFetch = window.fetch.bind(window);
 
                     window.fetch = async function(input, init) {
-                        if (settings.resolution === '1080p') {
-                            return nativeFetch(input, init);
-                        }
                         try {
                             var reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
                             if (reqUrl) {
@@ -638,7 +635,12 @@ class MainActivity : AppCompatActivity() {
                                     clone.headers.forEach(function(val, key) {
                                         headers[key] = val;
                                     });
-                                    var targetOs = settings.resolution === '1080p-hq' ? 'tizen' : 'android';
+                                    var targetOs = settings.resolution === '1080p-hq'
+                                        ? 'tizen'
+                                        : (settings.resolution === '1080p' ? 'windows' : 'android');
+                                    var targetDims = settings.resolution === '720p'
+                                        ? { widthInPixels: 1280, heightInPixels: 720 }
+                                        : { widthInPixels: 4096, heightInPixels: 2160 };
                                     if (headers['x-ms-device-info']) {
                                         try {
                                             var devInfo = JSON.parse(headers['x-ms-device-info']);
@@ -646,10 +648,9 @@ class MainActivity : AppCompatActivity() {
                                                 if (devInfo.dev.os) {
                                                     devInfo.dev.os.name = targetOs;
                                                 }
-                                                if (devInfo.dev.displayInfo && devInfo.dev.displayInfo.dimensions) {
-                                                    devInfo.dev.displayInfo.dimensions = settings.resolution === '1080p-hq'
-                                                        ? { widthInPixels: 4096, heightInPixels: 2160 }
-                                                        : { widthInPixels: 1280, heightInPixels: 720 };
+                                                if (devInfo.dev.displayInfo) {
+                                                    devInfo.dev.displayInfo.dimensions = targetDims;
+                                                    devInfo.dev.displayInfo.pixelDensity = { dpiX: 1, dpiY: 1 };
                                                 }
                                                 headers['x-ms-device-info'] = JSON.stringify(devInfo);
                                             }
