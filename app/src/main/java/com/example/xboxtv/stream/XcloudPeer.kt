@@ -53,6 +53,8 @@ class XcloudPeer(
         /** Server-rendered message dialog. Call [complete] with the chosen button index. */
         fun onMessageDialog(title: String, text: String, buttons: List<String>, cancelIndex: Int, complete: (Int) -> Unit)
         fun onLog(line: String)
+        /** The server ended the session (game quit from the Xbox guide, idle timeout, ...). */
+        fun onServerDisconnect(reason: String)
     }
 
     private val factory: PeerConnectionFactory
@@ -367,6 +369,10 @@ class XcloudPeer(
                 }
             }
             "/streaming/systemUi/messages/ShowVirtualKeyboard" -> cancel()
+            "/streaming/sessionLifetimeManagement/serverInitiatedDisconnect" -> {
+                complete(JSONObject())
+                listener.onServerDisconnect(msg.optString("content"))
+            }
             else -> sendText("message", JSONObject().put("type", "Unhandled").put("id", id)
                 .put("target", target).put("cv", incrementCv(cv)).toString())
         }

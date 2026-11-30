@@ -379,7 +379,8 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
             delay(1500)
             val state = gssv.sessionState()
             Log.i(TAG, "session state after disconnect: $state")
-            if (state == null || state == "Failed") {
+            val alive = state in setOf("Provisioned", "Provisioning", "ReadyToConnect", "WaitingForResources", "Unknown")
+            if (!alive) {
                 sessionEnded = true
                 android.widget.Toast.makeText(this@StreamActivity, "Sessione di gioco terminata", android.widget.Toast.LENGTH_SHORT).show()
                 finish()
@@ -413,6 +414,16 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     }
 
     override fun onLog(line: String) {}
+
+    override fun onServerDisconnect(reason: String) {
+        Log.i(TAG, "server initiated disconnect: $reason")
+        runOnUiThread {
+            if (isFinishing) return@runOnUiThread
+            sessionEnded = true
+            android.widget.Toast.makeText(this, "Partita chiusa", android.widget.Toast.LENGTH_SHORT).show()
+            finish()
+        }
+    }
 
     override fun onDestroy() {
         keepAliveJob?.cancel()
