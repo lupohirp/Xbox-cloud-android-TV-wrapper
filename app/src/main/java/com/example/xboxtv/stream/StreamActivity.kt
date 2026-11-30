@@ -48,6 +48,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     private lateinit var renderer: SurfaceViewRenderer
     private lateinit var status: TextView
     private lateinit var statsView: TextView
+    private lateinit var hintView: TextView
     private lateinit var menu: OverlayMenu
     private val eglBase: EglBase = EglBase.create()
     private val sharpen = SharpenDrawer()
@@ -63,6 +64,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     private var pendingReconnect = false
 
     private val gamepad = GamepadInput(
+        onGuideButton = { runOnUiThread { onStadiaButton() } },
         onSettingsButton = {
             runOnUiThread { if (menu.isShowing) menu.cancel() else showPauseMenu() }
         },
@@ -72,6 +74,44 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
             }
         },
     )
+
+    private var pendingGuide: Runnable? = null
+    private var guideHintShown = 0
+
+    /**
+     * Stadia/Xbox button: single press = Xbox guide (sent after a short delay), double press =
+     * streaming settings. The Xbox guide is rendered by the console, so the app cannot add an
+     * entry to it; this is the closest equivalent.
+     */
+    private fun onStadiaButton() {
+        if (menu.isShowing) { menu.cancel(); return }
+        val pending = pendingGuide
+        if (pending != null) {
+            renderer.removeCallbacks(pending)
+            pendingGuide = null
+            showPauseMenu()
+            return
+        }
+        val r = Runnable {
+            pendingGuide = null
+            pressXboxGuide()
+            if (guideHintShown < 3) {
+                guideHintShown++
+                showHint("Doppio tocco sul tasto Stadia = impostazioni streaming")
+            }
+        }
+        pendingGuide = r
+        renderer.postDelayed(r, DOUBLE_TAP_MS)
+    }
+
+    private fun showHint(text: String) {
+        hintView.text = text
+        hintView.visibility = View.VISIBLE
+        hintView.removeCallbacks(hideHint)
+        hintView.postDelayed(hideHint, 3500)
+    }
+
+    private val hideHint = Runnable { hintView.visibility = View.GONE }
 
     /** Sends a short Xbox (Nexus) button press to the cloud console. */
     private fun pressXboxGuide() {
@@ -108,6 +148,17 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         root.addView(renderer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
         root.addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(statsView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = 8 })
+        hintView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(24, 12, 24, 12)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 20f
+                setColor(Color.parseColor("#E6107C10"))
+            }
+            visibility = View.GONE
+        }
+        root.addView(hintView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = 40 })
         setContentView(root)
         menu = OverlayMenu(this, root)
 
@@ -141,7 +192,21 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
 
     private suspend fun start(titleId: String) {
         try {
-            gssv.startSession(titleId) { q -> runOnUiThread { status.text = queueText(q) } }
+            var attempt = 0
+            while (true) {
+                try {
+                    gssv.startSession(titleId) { q -> runOnUiThread { status.text = queueText(q) } }
+                    break
+                } catch (e: IllegalStateException) {
+                    // Right after quitting, the server may still be tearing the previous console
+                    // down and briefly refuses new sessions: wait and retry automatically.
+                    val busy = e.message?.contains("would be denied", ignoreCase = true) == true
+                    if (!busy || ++attempt > 4) throw e
+                    gssv.forgetSession()
+                    status.text = "Il server sta chiudendo la partita precedente.\nNuovo tentativo tra 10 secondi… ($attempt/4)"
+                    delay(10_000)
+                }
+            }
             connectPeer()
             keepAliveJob = lifecycleScope.launch {
                 while (isActive) {
@@ -294,7 +359,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         entries += (if (pendingReconnect) "⟳  Applica * (riconnetti stream)" else "⟳  Riconnetti stream") to { _ -> reconnect() }
         entries += "✕  Esci dallo stream" to { i -> confirmExit(i) }
 
-        val message = "Tasto Cattura/Assistente dello Stadia o Indietro: apri/chiudi · * si applica con \"Riconnetti stream\""
+        val message = "Doppio tocco Stadia, tasto Cattura/Assistente o Indietro: apri/chiudi · * si applica con \"Riconnetti stream\""
         menu.show("Menu", message, entries.map { it.first }, cancelIndex = 0, initialIndex = index) { which ->
             entries.getOrNull(which)?.second?.invoke(which)
         }
@@ -444,6 +509,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     companion object {
         private const val TAG = "XboxTvStream"
         private const val STATS_TAG = "XboxTvStats"
+        private const val DOUBLE_TAP_MS = 320L
         const val EXTRA_TITLE_ID = "titleId"
         const val EXTRA_TITLE_NAME = "titleName"
 

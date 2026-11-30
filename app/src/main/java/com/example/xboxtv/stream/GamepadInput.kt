@@ -11,7 +11,9 @@ import kotlin.math.max
  * TV remotes that advertise SOURCE_GAMEPAD (e.g. "SONY TV VRC 001") are ignored.
  */
 class GamepadInput(
-    /** Stadia Capture/Assistant (or any extra button): opens the app's streaming settings. */
+    /** Stadia/Xbox button pressed (the activity decides: Xbox guide or, on double tap, settings). */
+    private val onGuideButton: () -> Unit,
+    /** Stadia Assistant/Capture buttons: open the app's streaming settings. */
     private val onSettingsButton: () -> Unit,
     private val onChange: (GamepadFrame) -> Unit,
 ) {
@@ -54,18 +56,19 @@ class GamepadInput(
             KeyEvent.KEYCODE_BUTTON_THUMBR -> f.copy(rightThumb = down)
             KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_MENU -> f.copy(menu = down)
             KeyEvent.KEYCODE_BUTTON_SELECT -> f.copy(view = down)
-            // Stadia/Xbox button = Xbox guide on the cloud console.
-            KeyEvent.KEYCODE_BUTTON_MODE -> f.copy(nexus = down)
+            KeyEvent.KEYCODE_BUTTON_MODE -> {
+                if (down && event.repeatCount == 0) onGuideButton()
+                return true
+            }
             KeyEvent.KEYCODE_DPAD_UP -> { keyUp = down; dpad(f) }
             KeyEvent.KEYCODE_DPAD_DOWN -> { keyDown = down; dpad(f) }
             KeyEvent.KEYCODE_DPAD_LEFT -> { keyLeft = down; dpad(f) }
             KeyEvent.KEYCODE_DPAD_RIGHT -> { keyRight = down; dpad(f) }
             else -> {
-                // Stadia Capture/Assistant buttons arrive as BUTTON_1..16 or unknown keycodes
-                // (scancodes BTN_TRIGGER_HAPPY*): use them to open the streaming settings.
-                val extra = event.keyCode in KeyEvent.KEYCODE_BUTTON_1..KeyEvent.KEYCODE_BUTTON_16 ||
-                    event.keyCode == KeyEvent.KEYCODE_UNKNOWN
-                if (extra && down && event.repeatCount == 0) onSettingsButton()
+                // Stadia extra keys arrive with BTN_TRIGGER_HAPPY* scancodes:
+                //   704/705 = Assistant/Capture -> streaming settings
+                //   706/707 = digital L2/R2 (the analog axes already drive the triggers) -> ignore
+                if (down && event.repeatCount == 0 && event.scanCode in SETTINGS_SCANCODES) onSettingsButton()
                 return true
             }
         }
@@ -114,6 +117,7 @@ class GamepadInput(
 
     companion object {
         private const val DEADZONE = 0.08f
+        private val SETTINGS_SCANCODES = setOf(0x2c0, 0x2c1) // BTN_TRIGGER_HAPPY1/2
         private val REMOTE_RE = Regex("remote|\\bvrc\\b|\\btv\\b|\\bir\\b|consumer control|keyboard")
     }
 }
