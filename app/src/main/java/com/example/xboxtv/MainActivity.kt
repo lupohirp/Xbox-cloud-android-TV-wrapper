@@ -169,6 +169,29 @@ class MainActivity : AppCompatActivity() {
             ensureWebViewFocus()
         }
 
+        if (isGamepadNexusButton(event)) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> {
+                    if (event.repeatCount == 0 && ::webView.isInitialized) {
+                        webView.evaluateJavascript(
+                            "window.__xboxTvNexusDown && window.__xboxTvNexusDown();",
+                            null
+                        )
+                    }
+                    return true
+                }
+                KeyEvent.ACTION_UP, KeyEvent.ACTION_CANCEL -> {
+                    if (::webView.isInitialized) {
+                        webView.evaluateJavascript(
+                            "window.__xboxTvNexusUp && window.__xboxTvNexusUp();",
+                            null
+                        )
+                    }
+                    return true
+                }
+            }
+        }
+
         // Prevent controller B button (which Android often maps to KEYCODE_BACK with
         // SOURCE_GAMEPAD/SOURCE_JOYSTICK or FLAG_FALLBACK) from leaving the game or exiting.
         if (event.keyCode == KeyEvent.KEYCODE_BACK &&
@@ -493,7 +516,7 @@ class MainActivity : AppCompatActivity() {
                     console.debug = noop;
                 } catch (e) {}
 
-                var SETTINGS_KEY = 'xbox_tv_bx_settings_v1';
+                var SETTINGS_KEY = 'xbox_tv_bx_settings_v2';
                 var DEFAULT_SETTINGS = {
                     playerType: 'video',
                     sharpness: 2,
@@ -502,8 +525,8 @@ class MainActivity : AppCompatActivity() {
                     saturation: 100,
                     brightness: 100,
                     resolution: '1080p',
-                    codecProfile: 'default',
-                    maxBitrate: 0,
+                    codecProfile: 'high',
+                    maxBitrate: 20000,
                     showStats: false,
                     fastUi: true
                 };
@@ -656,142 +679,173 @@ class MainActivity : AppCompatActivity() {
 
                 installFetchResolutionHook();
 
+                function installGamepadNexusHook() {
+                    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return;
+                    var origGetGamepads = navigator.getGamepads.bind(navigator);
+                    var nexusActive = false;
+                    var nexusTimestamp = 0;
+                    var nexusReleaseUntil = 0;
+
+                    window.__xboxTvNexusDown = function() {
+                        nexusActive = true;
+                        nexusTimestamp = performance.now();
+                        nexusReleaseUntil = Infinity;
+                    };
+
+                    window.__xboxTvNexusUp = function() {
+                        nexusActive = false;
+                        nexusTimestamp = performance.now();
+                        nexusReleaseUntil = nexusTimestamp + 250;
+                    };
+
+                    function wrapGamepadWithNexus(gp, idx) {
+                        var buttons = [];
+                        var srcButtons = gp.buttons || [];
+                        var maxLen = Math.max(srcButtons.length, 17);
+                        for (var i = 0; i < maxLen; i++) {
+                            if (i === 16) {
+                                buttons.push({
+                                    pressed: nexusActive,
+                                    touched: nexusActive,
+                                    value: nexusActive ? 1 : 0
+                                });
+                            } else if (i < srcButtons.length && srcButtons[i]) {
+                                buttons.push({
+                                    pressed: !!srcButtons[i].pressed,
+                                    touched: !!srcButtons[i].touched,
+                                    value: srcButtons[i].value
+                                });
+                            } else {
+                                buttons.push({ pressed: false, touched: false, value: 0 });
+                            }
+                        }
+                        return {
+                            id: gp.id,
+                            index: typeof gp.index === 'number' ? gp.index : idx,
+                            connected: gp.connected,
+                            timestamp: nexusTimestamp,
+                            mapping: gp.mapping || 'standard',
+                            axes: gp.axes ? Array.prototype.slice.call(gp.axes) : [0, 0, 0, 0],
+                            buttons: buttons,
+                            vibrationActuator: gp.vibrationActuator,
+                            hapticActuators: gp.hapticActuators
+                        };
+                    }
+
+                    navigator.getGamepads = function() {
+                        var pads = origGetGamepads();
+                        if (!nexusActive && performance.now() > nexusReleaseUntil) {
+                            return pads;
+                        }
+                        if (!pads) return pads;
+                        var out = [];
+                        var patched = false;
+                        for (var i = 0; i < pads.length; i++) {
+                            var gp = pads[i];
+                            if (gp && gp.connected && !patched) {
+                                out.push(wrapGamepadWithNexus(gp, i));
+                                patched = true;
+                            } else {
+                                out.push(gp);
+                            }
+                        }
+                        return out;
+                    };
+                }
+
+                installGamepadNexusHook();
+
                 var trackedPeerConnections = [];
 
                 function installWebRtcHooks() {
-                    function codecScore(c) {
-                        if (settings.codecProfile === 'default' || !c || !c.mimeType) return 3;
-                        if (c.mimeType.toLowerCase() === 'video/h264') {
-                            var fmtp = (c.sdpFmtpLine || '').toLowerCase();
-                            var m = fmtp.match(/profile-level-id=([0-9a-f]{3})/);
-                            var pid = m ? m[1] : '';
-                            if (settings.codecProfile === 'high') {
-                                if (pid.indexOf('64') === 0) return 0;
-                                if (pid.indexOf('4d') === 0) return 1;
-                                return 2;
+                    function setSdpCodecPreferences(sdp, preferredCodec) {
+                        var profilePrefix = preferredCodec === 'high'
+                            ? '4d'
+                            : (preferredCodec === 'low' ? '420' : '42e');
+
+                        var eol = sdp.indexOf('\r\n') !== -1 ? '\r\n' : '\n';
+                        var lines = sdp.split(eol);
+                        var preferredIds = [];
+                        var rtxApt = {};
+
+                        for (var j = 0; j < lines.length; j++) {
+                            var fmtp = lines[j];
+                            var profMatch = fmtp.match(/^a=fmtp:(\d+).*profile-level-id=([0-9a-f]{6})/i);
+                            if (profMatch && profMatch[2].toLowerCase().indexOf(profilePrefix) === 0) {
+                                preferredIds.push(profMatch[1]);
                             }
-                            if (settings.codecProfile === 'standard') {
-                                return pid.indexOf('42e') === 0 ? 0 : 2;
-                            }
-                            if (settings.codecProfile === 'low') {
-                                return pid.indexOf('420') === 0 ? 0 : 2;
+                            var aptMatch = fmtp.match(/^a=fmtp:(\d+)\s+.*apt=(\d+)/i);
+                            if (aptMatch) {
+                                rtxApt[aptMatch[2]] = aptMatch[1];
                             }
                         }
-                        return 3;
+
+                        if (!preferredIds.length) return sdp;
+
+                        var orderedPreferred = [];
+                        preferredIds.forEach(function(id) {
+                            orderedPreferred.push(id);
+                            if (rtxApt[id]) orderedPreferred.push(rtxApt[id]);
+                        });
+
+                        for (var i = 0; i < lines.length; i++) {
+                            if (lines[i].indexOf('m=video ') !== 0) continue;
+                            var tmp = lines[i].trim().split(' ');
+                            if (tmp.length > 3) {
+                                var ids = tmp.slice(3).filter(function(item) {
+                                    return orderedPreferred.indexOf(item) === -1;
+                                });
+                                ids = orderedPreferred.concat(ids);
+                                lines[i] = tmp.slice(0, 3).concat(ids).join(' ');
+                            }
+                            break;
+                        }
+
+                        return lines.join(eol);
                     }
 
-                    function sortCodecs(codecs) {
-                        return codecs
-                            .map(function(c, idx) { return { c: c, idx: idx, s: codecScore(c) }; })
-                            .sort(function(a, b) { return a.s !== b.s ? a.s - b.s : a.idx - b.idx; })
-                            .map(function(item) { return item.c; });
+                    function patchSdpBitrate(sdp, videoBitrateKbps) {
+                        var eol = sdp.indexOf('\r\n') !== -1 ? '\r\n' : '\n';
+                        var lines = sdp.split(eol);
+                        var bLine = 'b=AS:' + videoBitrateKbps;
+
+                        for (var i = 0; i < lines.length; i++) {
+                            if (lines[i].indexOf('m=video ') !== 0) continue;
+                            var j = i + 1;
+                            while (j < lines.length) {
+                                var line = lines[j];
+                                if (line.indexOf('i=') === 0 || line.indexOf('c=') === 0) {
+                                    j++;
+                                    continue;
+                                }
+                                if (line.indexOf('b=AS:') === 0) {
+                                    lines[j] = bLine;
+                                    break;
+                                }
+                                if (line.indexOf('m=') === 0) {
+                                    lines.splice(j, 0, bLine);
+                                    break;
+                                }
+                                j++;
+                            }
+                            if (j === lines.length) {
+                                lines.push(bLine);
+                            }
+                            break;
+                        }
+
+                        return lines.join(eol);
                     }
 
                     function patchSdp(sdp) {
                         if (!sdp || typeof sdp !== 'string') return sdp;
-                        if (settings.codecProfile === 'default' && settings.maxBitrate <= 0) return sdp;
-
-                        var eol = sdp.indexOf('\r\n') !== -1 ? '\r\n' : '\n';
-                        var lines = sdp.split(eol);
-                        var mStart = -1;
-                        var mEnd = lines.length;
-                        for (var i = 0; i < lines.length; i++) {
-                            if (lines[i].indexOf('m=video ') === 0) {
-                                mStart = i;
-                            } else if (mStart !== -1 && lines[i].indexOf('m=') === 0) {
-                                mEnd = i;
-                                break;
-                            }
-                        }
-                        if (mStart === -1) return sdp;
-
-                        var h264Pts = {};
-                        var rtxApt = {};
-                        var fmtpMap = {};
-                        for (var j = mStart + 1; j < mEnd; j++) {
-                            var line = lines[j];
-                            var rtpMatch = line.match(/^a=rtpmap:(\d+)\s+H264\//i);
-                            if (rtpMatch) h264Pts[rtpMatch[1]] = true;
-                            var fmtpMatch = line.match(/^a=fmtp:(\d+)\s+(.*)$/);
-                            if (fmtpMatch) {
-                                fmtpMap[fmtpMatch[1]] = { index: j, params: fmtpMatch[2] };
-                                var aptMatch = fmtpMatch[2].match(/apt=(\d+)/);
-                                if (aptMatch) rtxApt[fmtpMatch[1]] = aptMatch[1];
-                            }
-                        }
-
-                        var h264Ids = Object.keys(h264Pts);
-                        if (h264Ids.length === 0) return sdp;
-
                         if (settings.codecProfile !== 'default') {
-                            function ptScore(pt) {
-                                var entry = fmtpMap[pt];
-                                var params = entry ? entry.params.toLowerCase() : '';
-                                var m = params.match(/profile-level-id=([0-9a-f]{3})/);
-                                var pid = m ? m[1] : '';
-                                if (settings.codecProfile === 'high') {
-                                    if (pid.indexOf('64') === 0) return 0;
-                                    if (pid.indexOf('4d') === 0) return 1;
-                                    return 2;
-                                }
-                                if (settings.codecProfile === 'standard') return pid.indexOf('42e') === 0 ? 0 : 2;
-                                if (settings.codecProfile === 'low') return pid.indexOf('420') === 0 ? 0 : 2;
-                                return 2;
-                            }
-
-                            h264Ids.sort(function(a, b) { return ptScore(a) - ptScore(b); });
-                            var mParts = lines[mStart].split(' ');
-                            if (mParts.length > 3) {
-                                var header = mParts.slice(0, 3);
-                                var pts = mParts.slice(3);
-                                var used = {};
-                                var ordered = [];
-                                h264Ids.forEach(function(pt) {
-                                    if (pts.indexOf(pt) !== -1 && !used[pt]) {
-                                        ordered.push(pt);
-                                        used[pt] = true;
-                                        Object.keys(rtxApt).forEach(function(rtxPt) {
-                                            if (rtxApt[rtxPt] === pt && pts.indexOf(rtxPt) !== -1 && !used[rtxPt]) {
-                                                ordered.push(rtxPt);
-                                                used[rtxPt] = true;
-                                            }
-                                        });
-                                    }
-                                });
-                                pts.forEach(function(pt) {
-                                    if (!used[pt]) ordered.push(pt);
-                                });
-                                lines[mStart] = header.concat(ordered).join(' ');
-                            }
+                            sdp = setSdpCodecPreferences(sdp, settings.codecProfile);
                         }
-
                         if (settings.maxBitrate > 0) {
-                            var br = settings.maxBitrate;
-                            h264Ids.forEach(function(pt) {
-                                var entry = fmtpMap[pt];
-                                if (!entry) return;
-                                var p = entry.params.replace(/;?\bx-google-(?:min|start|max)-bitrate=\d+/g, '');
-                                p += ';x-google-max-bitrate=' + br;
-                                lines[entry.index] = 'a=fmtp:' + pt + ' ' + p;
-                            });
-
-                            var hasBas = false;
-                            var insertPos = mStart + 1;
-                            for (var k = mStart + 1; k < mEnd; k++) {
-                                if (lines[k].indexOf('c=') === 0 || lines[k].indexOf('i=') === 0) {
-                                    insertPos = k + 1;
-                                } else if (lines[k].indexOf('b=AS:') === 0) {
-                                    hasBas = true;
-                                    lines[k] = 'b=AS:' + br;
-                                    break;
-                                }
-                            }
-                            if (!hasBas) {
-                                lines.splice(insertPos, 0, 'b=AS:' + br);
-                            }
+                            sdp = patchSdpBitrate(sdp, settings.maxBitrate);
                         }
-
-                        return lines.join(eol);
+                        return sdp;
                     }
 
                     try {
@@ -810,44 +864,25 @@ class MainActivity : AppCompatActivity() {
                             window.RTCPeerConnection = WrappedPC;
                         }
 
-                        if (typeof RTCRtpTransceiver !== 'undefined' &&
-                            RTCRtpTransceiver.prototype &&
-                            RTCRtpTransceiver.prototype.setCodecPreferences) {
-                            var origSetPrefs = RTCRtpTransceiver.prototype.setCodecPreferences;
-                            RTCRtpTransceiver.prototype.setCodecPreferences = function(codecs) {
-                                if (settings.codecProfile !== 'default' &&
-                                    Array.isArray(codecs) &&
-                                    codecs.some(function(c) {
-                                        return c && c.mimeType && c.mimeType.toLowerCase().indexOf('video/') === 0;
-                                    })) {
+                        if (typeof RTCPeerConnection !== 'undefined' &&
+                            RTCPeerConnection.prototype &&
+                            typeof RTCPeerConnection.prototype.setLocalDescription === 'function') {
+                            var origSetLocalDescription = RTCPeerConnection.prototype.setLocalDescription;
+                            RTCPeerConnection.prototype.setLocalDescription = function(desc) {
+                                if (desc && desc.sdp && (settings.codecProfile !== 'default' || settings.maxBitrate > 0)) {
                                     try {
-                                        return origSetPrefs.call(this, sortCodecs(codecs));
+                                        var patched = { type: desc.type, sdp: patchSdp(desc.sdp) };
+                                        var restArgs = Array.prototype.slice.call(arguments, 1);
+                                        var self = this;
+                                        var origArgs = arguments;
+                                        return origSetLocalDescription.apply(self, [patched].concat(restArgs))
+                                            .catch(function() {
+                                                return origSetLocalDescription.apply(self, origArgs);
+                                            });
                                     } catch (err) {}
                                 }
-                                return origSetPrefs.call(this, codecs);
+                                return origSetLocalDescription.apply(this, arguments);
                             };
-                        }
-
-                        if (typeof RTCPeerConnection !== 'undefined' && RTCPeerConnection.prototype) {
-                            ['setLocalDescription', 'setRemoteDescription'].forEach(function(fnName) {
-                                var origFn = RTCPeerConnection.prototype[fnName];
-                                if (typeof origFn !== 'function') return;
-                                RTCPeerConnection.prototype[fnName] = function(desc) {
-                                    if (desc && desc.sdp && (settings.codecProfile !== 'default' || settings.maxBitrate > 0)) {
-                                        try {
-                                            var patched = { type: desc.type, sdp: patchSdp(desc.sdp) };
-                                            var restArgs = Array.prototype.slice.call(arguments, 1);
-                                            var self = this;
-                                            var origArgs = arguments;
-                                            return origFn.apply(self, [patched].concat(restArgs))
-                                                .catch(function() {
-                                                    return origFn.apply(self, origArgs);
-                                                });
-                                        } catch (err) {}
-                                    }
-                                    return origFn.apply(this, arguments);
-                                };
-                            });
                         }
                     } catch (e) {}
                 }
@@ -943,10 +978,10 @@ class MainActivity : AppCompatActivity() {
                         host.appendChild(svg);
                     }
 
-                    // Better xCloud VideoPlayer SVG Unsharp Mask formula:
-                    // 0 -1 0 / -1 C -1 / 0 -1 0 where C = 7 - (sharpness / 2 - 1) * 0.5
-                    var center = (7 - (sharpness / 2 - 1) * 0.5).toFixed(1);
-                    var kernel = '0 -1 0 -1 ' + center + ' -1 0 -1 0';
+                    // Pre-normalized 5-tap unsharp mask kernel (sum = 1.0) matching Bilanciato profile
+                    var w = +(sharpness * 0.17).toFixed(3);
+                    var center = +(1 + 4 * w).toFixed(3);
+                    var kernel = '0 -' + w + ' 0 -' + w + ' ' + center + ' -' + w + ' 0 -' + w + ' 0';
                     var matrixEl = document.getElementById(MATRIX_ID);
                     if (matrixEl && matrixEl.getAttribute('kernelMatrix') !== kernel) {
                         matrixEl.setAttribute('kernelMatrix', kernel);
@@ -2049,6 +2084,13 @@ class MainActivity : AppCompatActivity() {
     private fun isGamepadSource(source: Int): Boolean {
         return (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
             (source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+    }
+
+    private fun isGamepadNexusButton(event: KeyEvent): Boolean {
+        if (!isGamepadSource(event.source)) return false
+        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE) return true
+        if (event.keyCode == KeyEvent.KEYCODE_UNKNOWN && event.scanCode in 704..708) return true
+        return false
     }
 
     private fun isXboxOrigin(url: String?): Boolean {
