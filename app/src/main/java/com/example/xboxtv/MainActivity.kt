@@ -7,8 +7,6 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.media.MediaCodecList
 import android.media.MediaFormat
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
@@ -369,12 +367,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun determineAutoStreamProfile(): StreamProfile {
         val (panelWidth, panelHeight) = getPhysicalDisplaySize()
-        val (downMbps, _) = getNetworkBandwidthInfo()
 
+        // Network bandwidth is NOT used: on Wi-Fi Android reports a coarse placeholder
+        // (e.g. LinkDnBandwidth=10000Kbps on Bravia) that wrongly forced 720p.
+        // The user picks 720p explicitly in the in-page settings if needed.
         return if (panelWidth >= 1920 &&
             panelHeight >= 1080 &&
-            supportsHardwareAvc(1920, 1080, 60.0) &&
-            (downMbps == null || downMbps >= MIN_MBPS_FOR_1080P)
+            supportsHardwareAvc(1920, 1080, 60.0)
         ) {
             PROFILE_1080P
         } else {
@@ -411,20 +410,6 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {
             false
-        }
-    }
-
-    private fun getNetworkBandwidthInfo(): Pair<Int?, Boolean> {
-        return try {
-            val cm = getSystemService(ConnectivityManager::class.java)
-            val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-            val downMbps = caps?.linkDownstreamBandwidthKbps
-                ?.takeIf { it > 0 }
-                ?.div(1000)
-            val isEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
-            downMbps to isEthernet
-        } catch (_: Exception) {
-            null to false
         }
     }
 
@@ -606,11 +591,17 @@ class MainActivity : AppCompatActivity() {
                     });
                 } catch (e) {}
 
+                // Advertised screen follows the in-page "Risoluzione Stream" setting:
+                // xCloud caps the stream to the reported screen size.
+                var force720 = settings.resolution === '720p' || ${profile.width} < 1920;
+                var screenW = force720 ? 1280 : 1920;
+                var screenH = force720 ? 720 : 1080;
+                xlog('profilo schermo: ' + screenW + 'x' + screenH + ' (impostazione ' + settings.resolution + ')');
                 var screenProps = {
-                    width: ${profile.width},
-                    height: ${profile.height},
-                    availWidth: ${profile.width},
-                    availHeight: ${profile.height},
+                    width: screenW,
+                    height: screenH,
+                    availWidth: screenW,
+                    availHeight: screenH,
                     colorDepth: 24,
                     pixelDepth: 24
                 };
@@ -702,12 +693,20 @@ class MainActivity : AppCompatActivity() {
 
                 installFetchResolutionHook();
 
-                function installGamepadNexusHook() {
+                // ====== Gamepad filtering (hide TV remote) + Nexus/Guide button ======
+                // Android TV remotes (e.g. "SONY TV VRC 001") advertise SOURCE_JOYSTICK, so
+                // Chromium exposes them as gamepad #0 ahead of the real controller. xCloud then
+                // binds player 1 to the remote and the real pad's input is ignored by the game.
+                // We hide remote-like / non-standard pads and re-index the visible ones from 0,
+                // both in navigator.getGamepads() and in gamepad(dis)connected events.
+                function installGamepadHooks() {
                     if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return;
                     var origGetGamepads = navigator.getGamepads.bind(navigator);
                     var nexusActive = false;
                     var nexusTimestamp = 0;
                     var nexusReleaseUntil = 0;
+                    var compactIndexByRaw = {};
+                    var REMOTE_ID_RE = /remote|\bvrc\b|\btv\b|\bir\b|\brc\b|consumer control|keyboard/i;
 
                     window.__xboxTvNexusDown = function() {
                         nexusActive = true;
@@ -721,17 +720,27 @@ class MainActivity : AppCompatActivity() {
                         nexusReleaseUntil = nexusTimestamp + 250;
                     };
 
-                    function wrapGamepadWithNexus(gp, idx) {
-                        var buttons = [];
+                    function hasStandardPad(raw) {
+                        for (var i = 0; i < raw.length; i++) {
+                            if (raw[i] && raw[i].mapping === 'standard') return true;
+                        }
+                        return false;
+                    }
+
+                    function shouldHidePad(gp, raw) {
+                        if (!gp || gp.mapping === 'standard') return false;
+                        if (REMOTE_ID_RE.test(gp.id || '')) return true;
+                        // Unknown non-standard device next to a real controller: hide it too.
+                        return !!raw && hasStandardPad(raw);
+                    }
+
+                    function wrapGamepad(gp, newIndex, withNexus) {
                         var srcButtons = gp.buttons || [];
-                        var maxLen = Math.max(srcButtons.length, 17);
-                        for (var i = 0; i < maxLen; i++) {
-                            if (i === 16) {
-                                buttons.push({
-                                    pressed: nexusActive,
-                                    touched: nexusActive,
-                                    value: nexusActive ? 1 : 0
-                                });
+                        var len = withNexus ? Math.max(srcButtons.length, 17) : srcButtons.length;
+                        var buttons = [];
+                        for (var i = 0; i < len; i++) {
+                            if (withNexus && i === 16) {
+                                buttons.push({ pressed: nexusActive, touched: nexusActive, value: nexusActive ? 1 : 0 });
                             } else if (i < srcButtons.length && srcButtons[i]) {
                                 buttons.push({
                                     pressed: !!srcButtons[i].pressed,
@@ -744,9 +753,11 @@ class MainActivity : AppCompatActivity() {
                         }
                         return {
                             id: gp.id,
-                            index: typeof gp.index === 'number' ? gp.index : idx,
+                            index: newIndex,
                             connected: gp.connected,
-                            timestamp: nexusTimestamp,
+                            // Never freeze the timestamp: xCloud ignores pads whose timestamp
+                            // does not advance, which would drop stick input during Guide.
+                            timestamp: withNexus ? Math.max(gp.timestamp || 0, nexusTimestamp) : gp.timestamp,
                             mapping: gp.mapping || 'standard',
                             axes: gp.axes ? Array.prototype.slice.call(gp.axes) : [0, 0, 0, 0],
                             buttons: buttons,
@@ -755,28 +766,57 @@ class MainActivity : AppCompatActivity() {
                         };
                     }
 
-                    navigator.getGamepads = function() {
-                        var pads = origGetGamepads();
-                        if (!nexusActive && performance.now() > nexusReleaseUntil) {
-                            return pads;
-                        }
-                        if (!pads) return pads;
+                    function filteredGamepads() {
+                        var raw = origGetGamepads();
+                        if (!raw) return raw;
                         var out = [];
-                        var patched = false;
-                        for (var i = 0; i < pads.length; i++) {
-                            var gp = pads[i];
-                            if (gp && gp.connected && !patched) {
-                                out.push(wrapGamepadWithNexus(gp, i));
-                                patched = true;
-                            } else {
-                                out.push(gp);
-                            }
+                        for (var n = 0; n < raw.length; n++) out.push(null);
+                        var nexusOn = nexusActive || performance.now() <= nexusReleaseUntil;
+                        var map = {};
+                        var k = 0;
+                        for (var i = 0; i < raw.length; i++) {
+                            var gp = raw[i];
+                            if (!gp || shouldHidePad(gp, raw)) continue;
+                            var withNexus = nexusOn && k === 0;
+                            out[k] = (gp.index === k && !withNexus) ? gp : wrapGamepad(gp, k, withNexus);
+                            map[gp.index] = k;
+                            k++;
                         }
+                        compactIndexByRaw = map;
                         return out;
-                    };
+                    }
+
+                    navigator.getGamepads = filteredGamepads;
+
+                    function onPadEvent(e) {
+                        if (e.__xboxTvSynthetic) return;
+                        var gp = e && e.gamepad;
+                        if (!gp) return;
+                        var raw = origGetGamepads() || [];
+                        if (shouldHidePad(gp, raw)) {
+                            e.stopImmediatePropagation();
+                            xlog('gamepad nascosto (' + e.type + '): ' + gp.id);
+                            return;
+                        }
+                        var prevMap = compactIndexByRaw;
+                        filteredGamepads();
+                        // A disconnected pad is already gone from the raw list: use the old mapping.
+                        var map = e.type === 'gamepaddisconnected' ? prevMap : compactIndexByRaw;
+                        var k = map.hasOwnProperty(gp.index) ? map[gp.index] : gp.index;
+                        if (k === gp.index) return;
+                        e.stopImmediatePropagation();
+                        var ev = new Event(e.type);
+                        ev.__xboxTvSynthetic = true;
+                        Object.defineProperty(ev, 'gamepad', { value: wrapGamepad(gp, k, false) });
+                        xlog('gamepad ' + e.type + ': ' + gp.id + ' indice ' + gp.index + ' -> ' + k);
+                        window.dispatchEvent(ev);
+                    }
+
+                    window.addEventListener('gamepadconnected', onPadEvent, true);
+                    window.addEventListener('gamepaddisconnected', onPadEvent, true);
                 }
 
-                installGamepadNexusHook();
+                installGamepadHooks();
 
                 var trackedPeerConnections = [];
 
@@ -2278,8 +2318,6 @@ class MainActivity : AppCompatActivity() {
         private const val BACK_PRESS_EXIT_WINDOW_MS = 2_000L
         private const val LONG_PRESS_THRESHOLD_MS = 500L
         private const val BRIDGE_NAME = "XboxTvBridge"
-
-        private const val MIN_MBPS_FOR_1080P = 15
 
         private val PROFILE_1080P = StreamProfile(1920, 1080, "1080p")
         private val PROFILE_720P = StreamProfile(1280, 720, "720p")
