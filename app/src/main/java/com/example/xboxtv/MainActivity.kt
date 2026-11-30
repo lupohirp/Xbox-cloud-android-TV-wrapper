@@ -44,9 +44,8 @@ import java.util.Locale
 /**
  * Fullscreen Android TV WebView wrapper for Xbox Cloud Gaming (`https://play.xbox.com`)
  * with native Gamepad API focus/input handling, Windows Desktop Client Hints,
- * Better xCloud-style `tizen` 1080p-HQ session unlocking, WebRTC SDP H.264 High Profile
- * + 20 Mbps bitrate patching, WebGL2 AMD FidelityFX CAS rendering, and UI performance
- * optimizations for Smart TVs.
+ * and an interactive Better xCloud-style Settings & Live Stats overlay for testing
+ * player modes (Video vs WebGL2), Clarity Boost, codecs, bitrate, and UI speedups.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -55,7 +54,6 @@ class MainActivity : AppCompatActivity() {
     private var isDocumentStartScriptRegistered = false
     private var pendingPermissionRequest: PermissionRequest? = null
     private var lastBackPressedTime = 0L
-    private var sharpnessLevel = DEFAULT_VIDEO_FILTER
     private var remoteBackDownTime = 0L
     private var remoteBackLongPressHandled = false
 
@@ -81,10 +79,6 @@ class MainActivity : AppCompatActivity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-
-        sharpnessLevel = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getInt(KEY_VIDEO_FILTER, DEFAULT_VIDEO_FILTER)
-            .coerceIn(0, 3)
 
         setContentView(R.layout.activity_main)
         webView = findViewById(R.id.webView)
@@ -191,7 +185,7 @@ class MainActivity : AppCompatActivity() {
                     event.keyCode == KeyEvent.KEYCODE_SETTINGS ||
                     event.keyCode == KeyEvent.KEYCODE_PROG_BLUE)
             ) {
-                cycleSharpnessLevel()
+                toggleInPageSettings()
                 return true
             }
 
@@ -205,7 +199,7 @@ class MainActivity : AppCompatActivity() {
                             return true
                         } else if (event.eventTime - remoteBackDownTime >= LONG_PRESS_THRESHOLD_MS) {
                             remoteBackLongPressHandled = true
-                            cycleSharpnessLevel()
+                            toggleInPageSettings()
                             return true
                         }
                     }
@@ -271,7 +265,7 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(XboxTvBridge(), BRIDGE_NAME)
 
-        val xcloudScript = buildXCloudScript(activeStreamProfile, sharpnessLevel)
+        val xcloudScript = buildXCloudScript(activeStreamProfile)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(
                 webView,
@@ -311,10 +305,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!isDocumentStartScriptRegistered && isXboxOrigin(url)) {
-                    view?.evaluateJavascript(
-                        buildXCloudScript(activeStreamProfile, sharpnessLevel),
-                        null
-                    )
+                    view?.evaluateJavascript(buildXCloudScript(activeStreamProfile), null)
                 }
                 ensureWebViewFocus()
             }
@@ -330,31 +321,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun cycleSharpnessLevel() {
-        sharpnessLevel = (sharpnessLevel + 1) % 4
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .edit()
-            .putInt(KEY_VIDEO_FILTER, sharpnessLevel)
-            .apply()
-
+    private fun toggleInPageSettings() {
         if (::webView.isInitialized) {
             webView.evaluateJavascript(
-                "window.__xboxTvSetSharpness && window.__xboxTvSetSharpness($sharpnessLevel);",
+                "window.__xboxTvToggleSettings && window.__xboxTvToggleSettings();",
                 null
             )
         }
-
-        val labelRes = when (sharpnessLevel) {
-            0 -> R.string.sharpness_off
-            1 -> R.string.sharpness_low
-            2 -> R.string.sharpness_medium
-            else -> R.string.sharpness_high
-        }
-        Toast.makeText(
-            this,
-            getString(R.string.sharpness_toast, getString(labelRes)),
-            Toast.LENGTH_SHORT
-        ).show()
     }
 
     private fun determineAutoStreamProfile(): StreamProfile {
@@ -503,22 +476,83 @@ class MainActivity : AppCompatActivity() {
         return String.format(Locale.US, "%.4f", scale)
     }
 
-    private fun buildXCloudScript(profile: StreamProfile, initialSharpness: Int): String {
+    private fun buildXCloudScript(profile: StreamProfile): String {
         val menuScale = computeViewportScale(TARGET_MENU_VIEWPORT_WIDTH)
         val gameScale = computeViewportScale(profile.width)
 
         return """
             (function() {
-                if (window.__xboxTv1080pInjected) return;
-                window.__xboxTv1080pInjected = true;
+                if (window.__xboxTvInjected) return;
+                window.__xboxTvInjected = true;
 
-                // Silence noisy React/xCloud telemetry logs across WebView IPC -> logcat.
+                // Silence verbose React/xCloud telemetry logs across WebView IPC -> logcat.
                 try {
                     var noop = function() {};
                     console.log = noop;
                     console.info = noop;
                     console.debug = noop;
                 } catch (e) {}
+
+                var SETTINGS_KEY = 'xbox_tv_bx_settings_v1';
+                var DEFAULT_SETTINGS = {
+                    playerType: 'video',
+                    sharpness: 2,
+                    maxFps: 60,
+                    contrast: 100,
+                    saturation: 100,
+                    brightness: 100,
+                    resolution: '1080p',
+                    codecProfile: 'default',
+                    maxBitrate: 0,
+                    showStats: false,
+                    fastUi: true
+                };
+
+                function loadSettings() {
+                    var out = Object.assign({}, DEFAULT_SETTINGS);
+                    try {
+                        var raw = window.localStorage.getItem(SETTINGS_KEY);
+                        if (raw) {
+                            var parsed = JSON.parse(raw);
+                            if (parsed && typeof parsed === 'object') {
+                                if (['video', 'webgl2_compat', 'webgl2_desync'].indexOf(parsed.playerType) !== -1) {
+                                    out.playerType = parsed.playerType;
+                                }
+                                if (typeof parsed.sharpness === 'number') {
+                                    out.sharpness = Math.max(0, Math.min(10, Math.round(parsed.sharpness)));
+                                }
+                                if ([30, 45, 60].indexOf(parsed.maxFps) !== -1) {
+                                    out.maxFps = parsed.maxFps;
+                                }
+                                ['contrast', 'saturation', 'brightness'].forEach(function(k) {
+                                    if (typeof parsed[k] === 'number') {
+                                        out[k] = Math.max(80, Math.min(130, Math.round(parsed[k] / 5) * 5));
+                                    }
+                                });
+                                if (['1080p', '1080p-hq', '720p'].indexOf(parsed.resolution) !== -1) {
+                                    out.resolution = parsed.resolution;
+                                }
+                                if (['default', 'high', 'standard', 'low'].indexOf(parsed.codecProfile) !== -1) {
+                                    out.codecProfile = parsed.codecProfile;
+                                }
+                                if ([0, 8000, 10000, 12000, 15000, 20000].indexOf(parsed.maxBitrate) !== -1) {
+                                    out.maxBitrate = parsed.maxBitrate;
+                                }
+                                if (typeof parsed.showStats === 'boolean') out.showStats = parsed.showStats;
+                                if (typeof parsed.fastUi === 'boolean') out.fastUi = parsed.fastUi;
+                            }
+                        }
+                    } catch (e) {}
+                    return out;
+                }
+
+                var settings = loadSettings();
+
+                function saveSettings() {
+                    try {
+                        window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+                    } catch (e) {}
+                }
 
                 try {
                     Object.defineProperty(window, 'devicePixelRatio', {
@@ -562,35 +596,14 @@ class MainActivity : AppCompatActivity() {
                     overrideProps(Navigator.prototype, navProps);
                 }
 
-                function installFetch1080pHqHook() {
+                function installFetchResolutionHook() {
                     if (typeof window.fetch !== 'function') return;
                     var nativeFetch = window.fetch.bind(window);
 
-                    function generateMsDeviceInfo() {
-                        return {
-                            appInfo: {
-                                env: {
-                                    clientAppId: window.location.host,
-                                    clientAppType: 'browser',
-                                    clientAppVersion: '26.1.97',
-                                    clientSdkVersion: '10.3.7',
-                                    httpEnvironment: 'prod',
-                                    sdkInstallId: ''
-                                }
-                            },
-                            dev: {
-                                os: { name: 'tizen', ver: '22631.2715', platform: 'desktop' },
-                                hw: { make: 'Microsoft', model: 'unknown', sdktype: 'web' },
-                                browser: { browserName: 'chrome', browserVersion: '131.0.0.0' },
-                                displayInfo: {
-                                    dimensions: { widthInPixels: 4096, heightInPixels: 2160 },
-                                    pixelDensity: { dpiX: 1, dpiY: 1 }
-                                }
-                            }
-                        };
-                    }
-
                     window.fetch = async function(input, init) {
+                        if (settings.resolution === '1080p') {
+                            return nativeFetch(input, init);
+                        }
                         try {
                             var reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
                             if (reqUrl) {
@@ -602,16 +615,32 @@ class MainActivity : AppCompatActivity() {
                                     clone.headers.forEach(function(val, key) {
                                         headers[key] = val;
                                     });
-                                    headers['x-ms-device-info'] = JSON.stringify(generateMsDeviceInfo());
+                                    var targetOs = settings.resolution === '1080p-hq' ? 'tizen' : 'android';
+                                    if (headers['x-ms-device-info']) {
+                                        try {
+                                            var devInfo = JSON.parse(headers['x-ms-device-info']);
+                                            if (devInfo && devInfo.dev) {
+                                                if (devInfo.dev.os) {
+                                                    devInfo.dev.os.name = targetOs;
+                                                }
+                                                if (devInfo.dev.displayInfo && devInfo.dev.displayInfo.dimensions) {
+                                                    devInfo.dev.displayInfo.dimensions = settings.resolution === '1080p-hq'
+                                                        ? { widthInPixels: 4096, heightInPixels: 2160 }
+                                                        : { widthInPixels: 1280, heightInPixels: 720 };
+                                                }
+                                                headers['x-ms-device-info'] = JSON.stringify(devInfo);
+                                            }
+                                        } catch (err) {}
+                                    }
                                     var bodyText = await clone.text();
                                     if (bodyText) {
                                         try {
                                             var bodyObj = JSON.parse(bodyText);
                                             if (bodyObj && bodyObj.settings) {
-                                                bodyObj.settings.osName = 'tizen';
+                                                bodyObj.settings.osName = targetOs;
                                             }
                                             bodyText = JSON.stringify(bodyObj);
-                                        } catch (e) {}
+                                        } catch (err) {}
                                     }
                                     var reqOpts = { headers: headers };
                                     if (req.method === 'POST' && bodyText) {
@@ -625,17 +654,28 @@ class MainActivity : AppCompatActivity() {
                     };
                 }
 
-                installFetch1080pHqHook();
+                installFetchResolutionHook();
 
-                function installWebRtcQualityHooks() {
+                var trackedPeerConnections = [];
+
+                function installWebRtcHooks() {
                     function codecScore(c) {
-                        if (!c || !c.mimeType) return 3;
+                        if (settings.codecProfile === 'default' || !c || !c.mimeType) return 3;
                         if (c.mimeType.toLowerCase() === 'video/h264') {
                             var fmtp = (c.sdpFmtpLine || '').toLowerCase();
-                            var m = fmtp.match(/profile-level-id=([0-9a-f]{2})/);
-                            if (m && m[1] === '64') return 0;
-                            if (m && m[1] === '4d') return 1;
-                            return 2;
+                            var m = fmtp.match(/profile-level-id=([0-9a-f]{3})/);
+                            var pid = m ? m[1] : '';
+                            if (settings.codecProfile === 'high') {
+                                if (pid.indexOf('64') === 0) return 0;
+                                if (pid.indexOf('4d') === 0) return 1;
+                                return 2;
+                            }
+                            if (settings.codecProfile === 'standard') {
+                                return pid.indexOf('42e') === 0 ? 0 : 2;
+                            }
+                            if (settings.codecProfile === 'low') {
+                                return pid.indexOf('420') === 0 ? 0 : 2;
+                            }
                         }
                         return 3;
                     }
@@ -649,6 +689,8 @@ class MainActivity : AppCompatActivity() {
 
                     function patchSdp(sdp) {
                         if (!sdp || typeof sdp !== 'string') return sdp;
+                        if (settings.codecProfile === 'default' && settings.maxBitrate <= 0) return sdp;
+
                         var eol = sdp.indexOf('\r\n') !== -1 ? '\r\n' : '\n';
                         var lines = sdp.split(eol);
                         var mStart = -1;
@@ -669,100 +711,115 @@ class MainActivity : AppCompatActivity() {
                         for (var j = mStart + 1; j < mEnd; j++) {
                             var line = lines[j];
                             var rtpMatch = line.match(/^a=rtpmap:(\d+)\s+H264\//i);
-                            if (rtpMatch) {
-                                h264Pts[rtpMatch[1]] = true;
-                            }
+                            if (rtpMatch) h264Pts[rtpMatch[1]] = true;
                             var fmtpMatch = line.match(/^a=fmtp:(\d+)\s+(.*)$/);
                             if (fmtpMatch) {
                                 fmtpMap[fmtpMatch[1]] = { index: j, params: fmtpMatch[2] };
                                 var aptMatch = fmtpMatch[2].match(/apt=(\d+)/);
-                                if (aptMatch) {
-                                    rtxApt[fmtpMatch[1]] = aptMatch[1];
-                                }
+                                if (aptMatch) rtxApt[fmtpMatch[1]] = aptMatch[1];
                             }
                         }
 
                         var h264Ids = Object.keys(h264Pts);
                         if (h264Ids.length === 0) return sdp;
 
-                        function ptScore(pt) {
-                            var entry = fmtpMap[pt];
-                            var params = entry ? entry.params.toLowerCase() : '';
-                            var m = params.match(/profile-level-id=([0-9a-f]{2})/);
-                            if (m && m[1] === '64') return 0;
-                            if (m && m[1] === '4d') return 1;
-                            return 2;
+                        if (settings.codecProfile !== 'default') {
+                            function ptScore(pt) {
+                                var entry = fmtpMap[pt];
+                                var params = entry ? entry.params.toLowerCase() : '';
+                                var m = params.match(/profile-level-id=([0-9a-f]{3})/);
+                                var pid = m ? m[1] : '';
+                                if (settings.codecProfile === 'high') {
+                                    if (pid.indexOf('64') === 0) return 0;
+                                    if (pid.indexOf('4d') === 0) return 1;
+                                    return 2;
+                                }
+                                if (settings.codecProfile === 'standard') return pid.indexOf('42e') === 0 ? 0 : 2;
+                                if (settings.codecProfile === 'low') return pid.indexOf('420') === 0 ? 0 : 2;
+                                return 2;
+                            }
+
+                            h264Ids.sort(function(a, b) { return ptScore(a) - ptScore(b); });
+                            var mParts = lines[mStart].split(' ');
+                            if (mParts.length > 3) {
+                                var header = mParts.slice(0, 3);
+                                var pts = mParts.slice(3);
+                                var used = {};
+                                var ordered = [];
+                                h264Ids.forEach(function(pt) {
+                                    if (pts.indexOf(pt) !== -1 && !used[pt]) {
+                                        ordered.push(pt);
+                                        used[pt] = true;
+                                        Object.keys(rtxApt).forEach(function(rtxPt) {
+                                            if (rtxApt[rtxPt] === pt && pts.indexOf(rtxPt) !== -1 && !used[rtxPt]) {
+                                                ordered.push(rtxPt);
+                                                used[rtxPt] = true;
+                                            }
+                                        });
+                                    }
+                                });
+                                pts.forEach(function(pt) {
+                                    if (!used[pt]) ordered.push(pt);
+                                });
+                                lines[mStart] = header.concat(ordered).join(' ');
+                            }
                         }
 
-                        h264Ids.sort(function(a, b) { return ptScore(a) - ptScore(b); });
-
-                        // Reorder m=video payload types with H.264 High/Main first
-                        var mParts = lines[mStart].split(' ');
-                        if (mParts.length > 3) {
-                            var header = mParts.slice(0, 3);
-                            var pts = mParts.slice(3);
-                            var used = {};
-                            var ordered = [];
+                        if (settings.maxBitrate > 0) {
+                            var br = settings.maxBitrate;
                             h264Ids.forEach(function(pt) {
-                                if (pts.indexOf(pt) !== -1 && !used[pt]) {
-                                    ordered.push(pt);
-                                    used[pt] = true;
-                                    Object.keys(rtxApt).forEach(function(rtxPt) {
-                                        if (rtxApt[rtxPt] === pt && pts.indexOf(rtxPt) !== -1 && !used[rtxPt]) {
-                                            ordered.push(rtxPt);
-                                            used[rtxPt] = true;
-                                        }
-                                    });
-                                }
-                            });
-                            pts.forEach(function(pt) {
-                                if (!used[pt]) ordered.push(pt);
-                            });
-                            lines[mStart] = header.concat(ordered).join(' ');
-                        }
-
-                        // Boost bitrate hints on H.264 fmtp lines
-                        h264Ids.forEach(function(pt) {
-                            var entry = fmtpMap[pt];
-                            if (!entry) return;
-                            var p = entry.params;
-                            if (p.indexOf('x-google-max-bitrate') === -1) {
-                                p += ';x-google-min-bitrate=10000;x-google-start-bitrate=15000;x-google-max-bitrate=20000';
+                                var entry = fmtpMap[pt];
+                                if (!entry) return;
+                                var p = entry.params.replace(/;?\bx-google-(?:min|start|max)-bitrate=\d+/g, '');
+                                p += ';x-google-max-bitrate=' + br;
                                 lines[entry.index] = 'a=fmtp:' + pt + ' ' + p;
-                            }
-                        });
+                            });
 
-                        // Ensure b=AS:20000 exists in the m=video section
-                        var hasBas = false;
-                        var insertPos = mStart + 1;
-                        for (var k = mStart + 1; k < mEnd; k++) {
-                            if (lines[k].indexOf('c=') === 0) {
-                                insertPos = k + 1;
-                            } else if (lines[k].indexOf('b=AS:') === 0) {
-                                hasBas = true;
-                                var curVal = parseInt(lines[k].substring(5), 10) || 0;
-                                if (curVal < 20000) {
-                                    lines[k] = 'b=AS:20000';
+                            var hasBas = false;
+                            var insertPos = mStart + 1;
+                            for (var k = mStart + 1; k < mEnd; k++) {
+                                if (lines[k].indexOf('c=') === 0 || lines[k].indexOf('i=') === 0) {
+                                    insertPos = k + 1;
+                                } else if (lines[k].indexOf('b=AS:') === 0) {
+                                    hasBas = true;
+                                    lines[k] = 'b=AS:' + br;
+                                    break;
                                 }
-                                break;
                             }
-                        }
-                        if (!hasBas) {
-                            lines.splice(insertPos, 0, 'b=AS:20000');
+                            if (!hasBas) {
+                                lines.splice(insertPos, 0, 'b=AS:' + br);
+                            }
                         }
 
                         return lines.join(eol);
                     }
 
                     try {
+                        if (typeof RTCPeerConnection !== 'undefined') {
+                            var OrigPC = RTCPeerConnection;
+                            var WrappedPC = function() {
+                                var pc = new (Function.prototype.bind.apply(OrigPC, [null].concat(Array.prototype.slice.call(arguments))))();
+                                trackedPeerConnections.push(pc);
+                                if (trackedPeerConnections.length > 4) trackedPeerConnections.shift();
+                                return pc;
+                            };
+                            WrappedPC.prototype = OrigPC.prototype;
+                            Object.keys(OrigPC).forEach(function(k) {
+                                try { WrappedPC[k] = OrigPC[k]; } catch (e) {}
+                            });
+                            window.RTCPeerConnection = WrappedPC;
+                        }
+
                         if (typeof RTCRtpTransceiver !== 'undefined' &&
                             RTCRtpTransceiver.prototype &&
                             RTCRtpTransceiver.prototype.setCodecPreferences) {
                             var origSetPrefs = RTCRtpTransceiver.prototype.setCodecPreferences;
                             RTCRtpTransceiver.prototype.setCodecPreferences = function(codecs) {
-                                if (Array.isArray(codecs) && codecs.some(function(c) {
-                                    return c && c.mimeType && c.mimeType.toLowerCase().indexOf('video/') === 0;
-                                })) {
+                                if (settings.codecProfile !== 'default' &&
+                                    Array.isArray(codecs) &&
+                                    codecs.some(function(c) {
+                                        return c && c.mimeType && c.mimeType.toLowerCase().indexOf('video/') === 0;
+                                    })) {
                                     try {
                                         return origSetPrefs.call(this, sortCodecs(codecs));
                                     } catch (err) {}
@@ -772,32 +829,11 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         if (typeof RTCPeerConnection !== 'undefined' && RTCPeerConnection.prototype) {
-                            if (RTCPeerConnection.prototype.addTransceiver) {
-                                var origAddTransceiver = RTCPeerConnection.prototype.addTransceiver;
-                                RTCPeerConnection.prototype.addTransceiver = function(trackOrKind) {
-                                    var tr = origAddTransceiver.apply(this, arguments);
-                                    try {
-                                        var isVideo = trackOrKind === 'video' ||
-                                            (trackOrKind && trackOrKind.kind === 'video') ||
-                                            (tr && tr.receiver && tr.receiver.track && tr.receiver.track.kind === 'video');
-                                        if (isVideo && tr && typeof tr.setCodecPreferences === 'function' &&
-                                            typeof RTCRtpReceiver !== 'undefined' &&
-                                            RTCRtpReceiver.getCapabilities) {
-                                            var caps = RTCRtpReceiver.getCapabilities('video');
-                                            if (caps && caps.codecs && caps.codecs.length) {
-                                                tr.setCodecPreferences(sortCodecs(caps.codecs));
-                                            }
-                                        }
-                                    } catch (err) {}
-                                    return tr;
-                                };
-                            }
-
                             ['setLocalDescription', 'setRemoteDescription'].forEach(function(fnName) {
                                 var origFn = RTCPeerConnection.prototype[fnName];
                                 if (typeof origFn !== 'function') return;
                                 RTCPeerConnection.prototype[fnName] = function(desc) {
-                                    if (desc && desc.sdp) {
+                                    if (desc && desc.sdp && (settings.codecProfile !== 'default' || settings.maxBitrate > 0)) {
                                         try {
                                             var patched = { type: desc.type, sdp: patchSdp(desc.sdp) };
                                             var restArgs = Array.prototype.slice.call(arguments, 1);
@@ -816,7 +852,7 @@ class MainActivity : AppCompatActivity() {
                     } catch (e) {}
                 }
 
-                installWebRtcQualityHooks();
+                installWebRtcHooks();
 
                 window.__xboxTvConfig = {
                     menuWidth: $TARGET_MENU_VIEWPORT_WIDTH,
@@ -824,10 +860,12 @@ class MainActivity : AppCompatActivity() {
                     gameWidth: ${profile.width},
                     gameScale: '$gameScale'
                 };
-                window.__xboxTvSharpness = $initialSharpness;
 
                 var STYLE_ID = 'xbox-tv-1080p-style';
                 var UI_PERF_STYLE_ID = 'xbox-tv-ui-perf-style';
+                var SVG_ID = 'xbox-tv-svg-filters';
+                var MATRIX_ID = 'xbox-tv-sharpen-matrix';
+                var SVG_NS = 'http://www.w3.org/2000/svg';
                 var CANVAS_ID = 'xbox-tv-webgl-canvas';
                 var PIXEL_CLASS = 'xbox-tv-pixel';
                 var lastReportedRes = '';
@@ -837,27 +875,132 @@ class MainActivity : AppCompatActivity() {
                 var glCanvas = null;
                 var glCtx = null;
                 var glUniforms = null;
+                var glCurrentDesync = null;
                 var glFailed = false;
                 var renderToken = 0;
                 var lastDrawTime = 0;
-                var lastAppliedLevel = -1;
+                var lastAppliedUniformKey = '';
                 var lastCanvasW = 0;
                 var lastCanvasH = 0;
 
-                function getPreset(level) {
-                    if (level === 1) return { active: true, minIntervalMs: 0,  sharp: 2.0, contrast: 1.03, saturation: 1.05 };
-                    if (level === 2) return { active: true, minIntervalMs: 21, sharp: 2.0, contrast: 1.03, saturation: 1.05 };
-                    if (level === 3) return { active: true, minIntervalMs: 32, sharp: 2.0, contrast: 1.03, saturation: 1.05 };
-                    return { active: false, minIntervalMs: 0, sharp: 0.0, contrast: 1.0, saturation: 1.0 };
+                function isWebRtcVideo(v) {
+                    return v != null && v.srcObject != null;
                 }
 
-                function initWebGl2(canvas) {
-                    if (glCtx && !glCtx.isContextLost()) return true;
+                function getActiveWebRtcVideo() {
+                    var videos = document.querySelectorAll('video');
+                    for (var i = 0; i < videos.length; i++) {
+                        if (isWebRtcVideo(videos[i])) return videos[i];
+                    }
+                    return null;
+                }
+
+                function isInGame() {
+                    if (window.location.pathname.indexOf('/launch/') !== -1) {
+                        return true;
+                    }
+                    return getActiveWebRtcVideo() !== null;
+                }
+
+                function removeSvgSharpnessFilter() {
+                    var svg = document.getElementById(SVG_ID);
+                    if (svg && svg.parentNode) {
+                        svg.parentNode.removeChild(svg);
+                    }
+                }
+
+                function ensureSvgSharpnessFilter(sharpness) {
+                    if (sharpness <= 0) {
+                        removeSvgSharpnessFilter();
+                        return;
+                    }
+                    var host = document.body || document.documentElement;
+                    if (!host) return;
+
+                    var svg = document.getElementById(SVG_ID);
+                    if (!svg) {
+                        svg = document.createElementNS(SVG_NS, 'svg');
+                        svg.setAttribute('id', SVG_ID);
+                        svg.setAttribute('aria-hidden', 'true');
+                        svg.style.cssText = 'position:fixed;width:0;height:0;overflow:hidden;pointer-events:none';
+
+                        var filter = document.createElementNS(SVG_NS, 'filter');
+                        filter.setAttribute('id', 'xbox-tv-sharpen');
+                        filter.setAttribute('x', '0%');
+                        filter.setAttribute('y', '0%');
+                        filter.setAttribute('width', '100%');
+                        filter.setAttribute('height', '100%');
+                        filter.setAttribute('color-interpolation-filters', 'sRGB');
+
+                        var matrix = document.createElementNS(SVG_NS, 'feConvolveMatrix');
+                        matrix.setAttribute('id', MATRIX_ID);
+                        matrix.setAttribute('order', '3');
+                        matrix.setAttribute('preserveAlpha', 'true');
+                        matrix.setAttribute('kernelMatrix', '0 0 0 0 1 0 0 0 0');
+
+                        filter.appendChild(matrix);
+                        svg.appendChild(filter);
+                        host.appendChild(svg);
+                    }
+
+                    // Better xCloud VideoPlayer SVG Unsharp Mask formula:
+                    // 0 -1 0 / -1 C -1 / 0 -1 0 where C = 7 - (sharpness / 2 - 1) * 0.5
+                    var center = (7 - (sharpness / 2 - 1) * 0.5).toFixed(1);
+                    var kernel = '0 -1 0 -1 ' + center + ' -1 0 -1 0';
+                    var matrixEl = document.getElementById(MATRIX_ID);
+                    if (matrixEl && matrixEl.getAttribute('kernelMatrix') !== kernel) {
+                        matrixEl.setAttribute('kernelMatrix', kernel);
+                    }
+                }
+
+                function getVideoPlayerFilterCss() {
+                    var parts = [];
+                    if (settings.sharpness > 0) {
+                        ensureSvgSharpnessFilter(settings.sharpness);
+                        parts.push('url(#xbox-tv-sharpen)');
+                    } else {
+                        removeSvgSharpnessFilter();
+                    }
+                    if (settings.saturation !== 100) parts.push('saturate(' + settings.saturation + '%)');
+                    if (settings.contrast !== 100) parts.push('contrast(' + settings.contrast + '%)');
+                    if (settings.brightness !== 100) parts.push('brightness(' + settings.brightness + '%)');
+                    return parts.length ? ('filter: ' + parts.join(' ') + ' !important;') : '';
+                }
+
+                function destroyGlContext() {
+                    if (glCtx) {
+                        try {
+                            var ext = glCtx.getExtension('WEBGL_lose_context');
+                            if (ext) ext.loseContext();
+                        } catch (e) {}
+                    }
+                    glCtx = null;
+                    glUniforms = null;
+                    glCurrentDesync = null;
+                    lastAppliedUniformKey = '';
+                    lastCanvasW = 0;
+                    lastCanvasH = 0;
+                }
+
+                function initWebGl2(canvas, desync) {
+                    if (glCtx && !glCtx.isContextLost() && glCurrentDesync === desync) {
+                        return true;
+                    }
+                    if (glCurrentDesync !== null && glCurrentDesync !== desync) {
+                        destroyGlContext();
+                        if (canvas.parentNode) {
+                            canvas.parentNode.removeChild(canvas);
+                        }
+                        glCanvas = null;
+                        canvas = ensureWebGlCanvas(getActiveWebRtcVideo());
+                        if (!canvas) return false;
+                    }
+
                     var opts = {
                         antialias: false,
                         alpha: false,
                         depth: false,
-                        desynchronized: true,
+                        desynchronized: !!desync,
                         preserveDrawingBuffer: false,
                         stencil: false,
                         powerPreference: 'high-performance'
@@ -872,7 +1015,6 @@ class MainActivity : AppCompatActivity() {
                         '    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);\n' +
                         '}';
 
-                    // AMD FidelityFX CAS (fast 5-tap mode) ported from Better xCloud WebGL2Player
                     var fsSrc =
                         '#version 300 es\n' +
                         'precision mediump float;\n' +
@@ -881,6 +1023,7 @@ class MainActivity : AppCompatActivity() {
                         'uniform vec2 iResolution;\n' +
                         'uniform vec2 texelSize;\n' +
                         'uniform float sharpenFactor;\n' +
+                        'uniform float brightness;\n' +
                         'uniform float contrast;\n' +
                         'uniform float saturation;\n' +
                         'const float CAS_CONTRAST_PEAK = 0.8 * -3.0 + 8.0;\n' +
@@ -910,6 +1053,7 @@ class MainActivity : AppCompatActivity() {
                         '    }\n' +
                         '    color = mix(vec3(dot(color, LUMA709)), color, saturation);\n' +
                         '    color = contrast * (color - 0.5) + 0.5;\n' +
+                        '    color = brightness * color;\n' +
                         '    fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);\n' +
                         '}';
 
@@ -939,7 +1083,6 @@ class MainActivity : AppCompatActivity() {
                     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
 
                     gl.useProgram(prog);
-
                     gl.activeTexture(gl.TEXTURE0);
                     var tex = gl.createTexture();
                     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -949,31 +1092,21 @@ class MainActivity : AppCompatActivity() {
                     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
                     glCtx = gl;
+                    glCurrentDesync = !!desync;
                     glUniforms = {
                         data: gl.getUniformLocation(prog, 'data'),
                         iResolution: gl.getUniformLocation(prog, 'iResolution'),
                         texelSize: gl.getUniformLocation(prog, 'texelSize'),
                         sharpenFactor: gl.getUniformLocation(prog, 'sharpenFactor'),
+                        brightness: gl.getUniformLocation(prog, 'brightness'),
                         contrast: gl.getUniformLocation(prog, 'contrast'),
                         saturation: gl.getUniformLocation(prog, 'saturation')
                     };
                     gl.uniform1i(glUniforms.data, 0);
-                    lastAppliedLevel = -1;
+                    lastAppliedUniformKey = '';
                     lastCanvasW = 0;
                     lastCanvasH = 0;
                     return true;
-                }
-
-                function isWebRtcVideo(v) {
-                    return v != null && v.srcObject != null;
-                }
-
-                function getActiveWebRtcVideo() {
-                    var videos = document.querySelectorAll('video');
-                    for (var i = 0; i < videos.length; i++) {
-                        if (isWebRtcVideo(videos[i])) return videos[i];
-                    }
-                    return null;
                 }
 
                 function stopWebGlOverlay() {
@@ -988,6 +1121,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 function ensureWebGlCanvas(video) {
+                    if (!video) return null;
                     var parent = video.parentNode || document.body;
                     if (!parent) return null;
 
@@ -1017,37 +1151,27 @@ class MainActivity : AppCompatActivity() {
                     return glCanvas;
                 }
 
-                function startWebGlOverlay(video, level) {
-                    if (glFailed || !video) {
-                        stopWebGlOverlay();
-                        return;
-                    }
-                    var preset = getPreset(level);
-                    if (!preset.active) {
+                function startWebGlOverlay(video) {
+                    var useDesync = settings.playerType === 'webgl2_desync';
+                    if (glFailed || !video || settings.playerType === 'video') {
                         stopWebGlOverlay();
                         return;
                     }
 
                     var canvas = ensureWebGlCanvas(video);
-                    if (!canvas || !initWebGl2(canvas)) {
+                    if (!canvas || !initWebGl2(canvas, useDesync)) {
                         glFailed = true;
                         stopWebGlOverlay();
                         return;
                     }
 
-                    canvas.style.display = 'block';
-                    video.classList.add(PIXEL_CLASS);
-
                     var myToken = ++renderToken;
                     lastDrawTime = 0;
+                    var firstFrameShown = false;
 
                     function renderFrame(now) {
                         if (myToken !== renderToken) return;
-                        var activeLevel = typeof window.__xboxTvSharpness === 'number'
-                            ? window.__xboxTvSharpness
-                            : $initialSharpness;
-                        var activePreset = getPreset(activeLevel);
-                        if (!activePreset.active || !isWebRtcVideo(video)) {
+                        if (settings.playerType === 'video' || !isWebRtcVideo(video)) {
                             stopWebGlOverlay();
                             return;
                         }
@@ -1058,12 +1182,13 @@ class MainActivity : AppCompatActivity() {
                             requestAnimationFrame(renderFrame);
                         }
 
+                        var minIntervalMs = settings.maxFps >= 60 ? 0 : Math.floor(1000 / settings.maxFps);
                         var ts = typeof now === 'number' ? now : performance.now();
                         if (video.readyState >= 2 &&
                             !video.paused &&
                             !video.ended &&
                             video.videoWidth > 0 &&
-                            (activePreset.minIntervalMs === 0 || (ts - lastDrawTime) >= activePreset.minIntervalMs)) {
+                            (minIntervalMs === 0 || (ts - lastDrawTime) >= minIntervalMs)) {
                             try {
                                 var vw = video.videoWidth;
                                 var vh = video.videoHeight;
@@ -1076,14 +1201,21 @@ class MainActivity : AppCompatActivity() {
                                     lastCanvasW = vw;
                                     lastCanvasH = vh;
                                 }
-                                if (lastAppliedLevel !== activeLevel) {
-                                    glCtx.uniform1f(glUniforms.sharpenFactor, activePreset.sharp);
-                                    glCtx.uniform1f(glUniforms.contrast, activePreset.contrast);
-                                    glCtx.uniform1f(glUniforms.saturation, activePreset.saturation);
-                                    lastAppliedLevel = activeLevel;
+                                var uKey = settings.sharpness + '|' + settings.brightness + '|' + settings.contrast + '|' + settings.saturation;
+                                if (lastAppliedUniformKey !== uKey) {
+                                    glCtx.uniform1f(glUniforms.sharpenFactor, settings.sharpness / 1.2);
+                                    glCtx.uniform1f(glUniforms.brightness, settings.brightness / 100);
+                                    glCtx.uniform1f(glUniforms.contrast, settings.contrast / 100);
+                                    glCtx.uniform1f(glUniforms.saturation, settings.saturation / 100);
+                                    lastAppliedUniformKey = uKey;
                                 }
                                 glCtx.texImage2D(glCtx.TEXTURE_2D, 0, glCtx.RGB, glCtx.RGB, glCtx.UNSIGNED_BYTE, video);
                                 glCtx.drawArrays(glCtx.TRIANGLES, 0, 3);
+                                if (!firstFrameShown) {
+                                    firstFrameShown = true;
+                                    canvas.style.display = 'block';
+                                    video.classList.add(PIXEL_CLASS);
+                                }
                                 lastDrawTime = ts;
                             } catch (err) {
                                 glFailed = true;
@@ -1099,8 +1231,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                function ensureUiPerfStyle(head) {
-                    if (document.getElementById(UI_PERF_STYLE_ID)) return;
+                function syncUiPerfStyle(head) {
+                    var existing = document.getElementById(UI_PERF_STYLE_ID);
+                    if (!settings.fastUi) {
+                        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+                        return;
+                    }
+                    if (existing) return;
                     var perfStyle = document.createElement('style');
                     perfStyle.id = UI_PERF_STYLE_ID;
                     perfStyle.textContent =
@@ -1121,12 +1258,575 @@ class MainActivity : AppCompatActivity() {
                     head.appendChild(perfStyle);
                 }
 
-                function isInGame() {
-                    if (window.location.pathname.indexOf('/launch/') !== -1) {
-                        return true;
+                // ====== Live Stream Stats HUD ======
+                var statsTimer = null;
+                var prevBytes = 0;
+                var prevDecodeTime = 0;
+                var prevFramesDecoded = 0;
+                var prevStatsTs = 0;
+
+                function ensureStatsBar() {
+                    var bar = document.getElementById('xbox-tv-stats-bar');
+                    if (!bar && document.body) {
+                        bar = document.createElement('div');
+                        bar.id = 'xbox-tv-stats-bar';
+                        bar.style.cssText =
+                            'position:fixed;top:6px;left:50%;transform:translateX(-50%);' +
+                            'z-index:2147483640;background:rgba(10,12,14,0.84);color:#e6edf3;' +
+                            'border:1px solid rgba(255,255,255,0.18);border-radius:8px;' +
+                            'padding:5px 12px;font-family:monospace;font-size:13px;' +
+                            'white-space:nowrap;pointer-events:none;display:none;';
+                        document.body.appendChild(bar);
                     }
-                    return getActiveWebRtcVideo() !== null;
+                    return bar;
                 }
+
+                function updateStatsBar() {
+                    var bar = ensureStatsBar();
+                    if (!bar) return;
+                    if (!settings.showStats || !isInGame()) {
+                        bar.style.display = 'none';
+                        return;
+                    }
+                    bar.style.display = 'block';
+                    var v = getActiveWebRtcVideo();
+                    var resStr = (v && v.videoWidth > 0) ? (v.videoWidth + 'x' + v.videoHeight) : '--';
+                    var pc = trackedPeerConnections.length ? trackedPeerConnections[trackedPeerConnections.length - 1] : null;
+                    if (!pc || typeof pc.getStats !== 'function') {
+                        bar.textContent = 'RIS: ' + resStr + ' | Player: ' + settings.playerType;
+                        return;
+                    }
+                    pc.getStats().then(function(report) {
+                        var fpsStr = '--';
+                        var bitrateStr = '--';
+                        var decodeStr = '--';
+                        var pingStr = '--';
+                        var nowMs = performance.now();
+
+                        report.forEach(function(stat) {
+                            if (stat.type === 'inbound-rtp' && (stat.kind === 'video' || stat.mediaType === 'video')) {
+                                if (typeof stat.framesPerSecond === 'number') {
+                                    fpsStr = Math.round(stat.framesPerSecond) + '';
+                                }
+                                if (typeof stat.bytesReceived === 'number' && prevStatsTs > 0 && nowMs > prevStatsTs) {
+                                    var mbps = ((stat.bytesReceived - prevBytes) * 8) / ((nowMs - prevStatsTs) * 1000);
+                                    if (mbps >= 0) bitrateStr = mbps.toFixed(1) + ' Mbps';
+                                }
+                                if (typeof stat.totalDecodeTime === 'number' && typeof stat.framesDecoded === 'number' &&
+                                    stat.framesDecoded > prevFramesDecoded && prevStatsTs > 0) {
+                                    var dtMs = ((stat.totalDecodeTime - prevDecodeTime) * 1000) / (stat.framesDecoded - prevFramesDecoded);
+                                    if (dtMs >= 0) decodeStr = dtMs.toFixed(1) + ' ms';
+                                }
+                                prevBytes = stat.bytesReceived || 0;
+                                prevDecodeTime = stat.totalDecodeTime || 0;
+                                prevFramesDecoded = stat.framesDecoded || 0;
+                                prevStatsTs = nowMs;
+                            } else if (stat.type === 'candidate-pair' && stat.state === 'succeeded' &&
+                                (stat.nominated || typeof stat.currentRoundTripTime === 'number')) {
+                                if (typeof stat.currentRoundTripTime === 'number') {
+                                    pingStr = Math.round(stat.currentRoundTripTime * 1000) + ' ms';
+                                }
+                            }
+                        });
+
+                        bar.textContent =
+                            'RIS: ' + resStr +
+                            ' | FPS: ' + fpsStr +
+                            ' | BITRATE: ' + bitrateStr +
+                            ' | DECODE: ' + decodeStr +
+                            ' | PING: ' + pingStr;
+                    }).catch(function() {});
+                }
+
+                function syncStatsTimer() {
+                    if (settings.showStats && isInGame()) {
+                        if (!statsTimer) {
+                            prevStatsTs = 0;
+                            statsTimer = setInterval(updateStatsBar, 1000);
+                        }
+                        updateStatsBar();
+                    } else {
+                        if (statsTimer) {
+                            clearInterval(statsTimer);
+                            statsTimer = null;
+                        }
+                        var bar = document.getElementById('xbox-tv-stats-bar');
+                        if (bar) bar.style.display = 'none';
+                    }
+                }
+
+                // ====== Better xCloud-style TV Settings Overlay ======
+                var settingsOpen = false;
+                var selectedRowIdx = 0;
+                var gpPollId = null;
+                var gpLastNavTime = 0;
+                var gpPrevButtons = {};
+
+                var SETTING_DEFS = [
+                    {
+                        key: 'playerType',
+                        label: 'Player Video',
+                        hint: 'Compatibile TV evita schermata bianca su Bravia',
+                        options: [
+                            { v: 'video', t: 'Video (Default)' },
+                            { v: 'webgl2_compat', t: 'WebGL2 CAS (Compatibile TV)' },
+                            { v: 'webgl2_desync', t: 'WebGL2 CAS (Desync)' }
+                        ],
+                        reload: false
+                    },
+                    {
+                        key: 'sharpness',
+                        label: 'Nitidezza Clarity Boost',
+                        hint: '0 = Off, 1–10 = affilatura (USM / WebGL2 CAS)',
+                        min: 0, max: 10, step: 1,
+                        format: function(v) { return v === 0 ? '0 (Off)' : String(v); },
+                        reload: false
+                    },
+                    {
+                        key: 'maxFps',
+                        label: 'Limite FPS (solo WebGL2)',
+                        hint: 'Limita i frame renderizzati in WebGL2',
+                        options: [
+                            { v: 60, t: '60 fps' },
+                            { v: 45, t: '45 fps' },
+                            { v: 30, t: '30 fps' }
+                        ],
+                        reload: false
+                    },
+                    {
+                        key: 'contrast',
+                        label: 'Contrasto',
+                        hint: '100% = originale (zero carico extra)',
+                        min: 80, max: 130, step: 5,
+                        format: function(v) { return v + '%'; },
+                        reload: false
+                    },
+                    {
+                        key: 'saturation',
+                        label: 'Saturazione',
+                        hint: '100% = originale',
+                        min: 80, max: 130, step: 5,
+                        format: function(v) { return v + '%'; },
+                        reload: false
+                    },
+                    {
+                        key: 'brightness',
+                        label: 'Luminosita',
+                        hint: '100% = originale',
+                        min: 80, max: 130, step: 5,
+                        format: function(v) { return v + '%'; },
+                        reload: false
+                    },
+                    {
+                        key: 'resolution',
+                        label: 'Risoluzione Stream (Richiede Ricarica)',
+                        hint: 'Default = standard; HQ (Tizen) forza profilo TV',
+                        options: [
+                            { v: '1080p', t: '1080p (Default)' },
+                            { v: '1080p-hq', t: '1080p-HQ (Tizen)' },
+                            { v: '720p', t: '720p' }
+                        ],
+                        reload: true
+                    },
+                    {
+                        key: 'codecProfile',
+                        label: 'Profilo Codec H.264 (Richiede Ricarica)',
+                        hint: 'High/Main riduce blocchi; Default = originale',
+                        options: [
+                            { v: 'default', t: 'Default (Originale)' },
+                            { v: 'high', t: 'High / Main (4d/64)' },
+                            { v: 'standard', t: 'Standard (42e)' },
+                            { v: 'low', t: 'Low (420 - Leggero)' }
+                        ],
+                        reload: true
+                    },
+                    {
+                        key: 'maxBitrate',
+                        label: 'Bitrate Massimo (Richiede Ricarica)',
+                        hint: 'Auto = negoziato da xCloud',
+                        options: [
+                            { v: 0, t: 'Default (Auto)' },
+                            { v: 20000, t: '20 Mbps' },
+                            { v: 15000, t: '15 Mbps' },
+                            { v: 12000, t: '12 Mbps' },
+                            { v: 10000, t: '10 Mbps' },
+                            { v: 8000, t: '8 Mbps' }
+                        ],
+                        reload: true
+                    },
+                    {
+                        key: 'showStats',
+                        label: 'Statistiche Stream in alto',
+                        hint: 'Mostra RIS, FPS, Bitrate, Decode ms e Ping in gioco',
+                        options: [
+                            { v: false, t: 'OFF' },
+                            { v: true, t: 'ON' }
+                        ],
+                        reload: false
+                    },
+                    {
+                        key: 'fastUi',
+                        label: 'Velocizza Menu TV',
+                        hint: 'Disattiva sfocature backdrop-filter e animazioni card',
+                        options: [
+                            { v: true, t: 'ON' },
+                            { v: false, t: 'OFF' }
+                        ],
+                        reload: false
+                    }
+                ];
+
+                function stepSetting(def, dir) {
+                    var cur = settings[def.key];
+                    if (def.options) {
+                        var idx = 0;
+                        for (var i = 0; i < def.options.length; i++) {
+                            if (def.options[i].v === cur) { idx = i; break; }
+                        }
+                        var nextIdx = (idx + dir + def.options.length) % def.options.length;
+                        settings[def.key] = def.options[nextIdx].v;
+                    } else {
+                        var nextVal = cur + dir * def.step;
+                        if (nextVal > def.max) nextVal = def.min;
+                        if (nextVal < def.min) nextVal = def.max;
+                        settings[def.key] = nextVal;
+                    }
+                    saveSettings();
+                    if (!def.reload) {
+                        if (def.key === 'playerType') {
+                            glFailed = false;
+                        }
+                        syncViewportMode();
+                    }
+                    renderSettingsRows();
+                }
+
+                function formatSettingValue(def) {
+                    var val = settings[def.key];
+                    if (def.options) {
+                        for (var i = 0; i < def.options.length; i++) {
+                            if (def.options[i].v === val) return def.options[i].t;
+                        }
+                        return String(val);
+                    }
+                    return def.format(val);
+                }
+
+                function ensureGearButton() {
+                    if (!document.body) return null;
+                    var btn = document.getElementById('xbox-tv-gear-btn');
+                    if (!btn) {
+                        btn = document.createElement('button');
+                        btn.id = 'xbox-tv-gear-btn';
+                        btn.type = 'button';
+                        btn.textContent = '\u2699\ufe0f Impostazioni';
+                        btn.style.cssText =
+                            'position:fixed;top:14px;right:18px;z-index:2147483645;' +
+                            'background:rgba(20,22,25,0.92);color:#fff;' +
+                            'border:2px solid #107C10;border-radius:8px;' +
+                            'padding:8px 14px;font-size:15px;font-weight:600;' +
+                            'font-family:sans-serif;cursor:pointer;';
+                        btn.addEventListener('click', function() {
+                            openSettingsOverlay();
+                        });
+                        document.body.appendChild(btn);
+                    }
+                    btn.style.display = (!isInGame() && !settingsOpen) ? 'block' : 'none';
+                    return btn;
+                }
+
+                var rowElements = [];
+
+                function updateSelectionHighlight() {
+                    for (var i = 0; i < rowElements.length; i++) {
+                        var el = rowElements[i];
+                        var active = i === selectedRowIdx;
+                        el.style.borderColor = active ? '#107C10' : 'rgba(255,255,255,0.08)';
+                        el.style.background = active ? '#1f2b20' : '#1c1f24';
+                        if (active && typeof el.scrollIntoView === 'function') {
+                            try { el.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+                        }
+                    }
+                }
+
+                function renderSettingsRows() {
+                    var list = document.getElementById('xbox-tv-settings-list');
+                    if (!list) return;
+                    while (list.firstChild) list.removeChild(list.firstChild);
+                    rowElements = [];
+
+                    SETTING_DEFS.forEach(function(def, idx) {
+                        var row = document.createElement('div');
+                        row.tabIndex = 0;
+                        row.style.cssText =
+                            'display:flex;justify-content:space-between;align-items:center;' +
+                            'padding:10px 14px;margin-bottom:6px;border-radius:8px;' +
+                            'border:2px solid rgba(255,255,255,0.08);background:#1c1f24;' +
+                            'cursor:pointer;outline:none;';
+
+                        var left = document.createElement('div');
+                        left.style.cssText = 'display:flex;flex-direction:column;padding-right:16px;';
+                        var title = document.createElement('span');
+                        title.textContent = def.label;
+                        title.style.cssText = 'color:#fff;font-size:16px;font-weight:600;';
+                        var hint = document.createElement('span');
+                        hint.textContent = def.hint;
+                        hint.style.cssText = 'color:#9aa4b2;font-size:12px;margin-top:2px;';
+                        left.appendChild(title);
+                        left.appendChild(hint);
+
+                        var right = document.createElement('div');
+                        right.style.cssText = 'display:flex;align-items:center;gap:8px;flex-shrink:0;';
+
+                        var prevBtn = document.createElement('button');
+                        prevBtn.type = 'button';
+                        prevBtn.textContent = '\u25c0';
+                        prevBtn.style.cssText =
+                            'background:#2b3038;color:#fff;border:none;border-radius:6px;' +
+                            'width:30px;height:30px;font-size:14px;cursor:pointer;';
+                        prevBtn.addEventListener('click', function(e) {
+                            e.stopPropagation();
+                            selectedRowIdx = idx;
+                            stepSetting(def, -1);
+                        });
+
+                        var valSpan = document.createElement('span');
+                        valSpan.textContent = formatSettingValue(def);
+                        valSpan.style.cssText =
+                            'min-width:190px;text-align:center;color:#5dc21e;' +
+                            'font-size:15px;font-weight:700;';
+
+                        var nextBtn = document.createElement('button');
+                        nextBtn.type = 'button';
+                        nextBtn.textContent = '\u25b6';
+                        nextBtn.style.cssText =
+                            'background:#2b3038;color:#fff;border:none;border-radius:6px;' +
+                            'width:30px;height:30px;font-size:14px;cursor:pointer;';
+                        nextBtn.addEventListener('click', function(e) {
+                            e.stopPropagation();
+                            selectedRowIdx = idx;
+                            stepSetting(def, 1);
+                        });
+
+                        right.appendChild(prevBtn);
+                        right.appendChild(valSpan);
+                        right.appendChild(nextBtn);
+
+                        row.appendChild(left);
+                        row.appendChild(right);
+                        row.addEventListener('click', function() {
+                            selectedRowIdx = idx;
+                            stepSetting(def, 1);
+                        });
+
+                        list.appendChild(row);
+                        rowElements.push(row);
+                    });
+
+                    var actions = document.createElement('div');
+                    actions.style.cssText = 'display:flex;gap:12px;margin-top:12px;';
+
+                    var reloadBtn = document.createElement('button');
+                    reloadBtn.type = 'button';
+                    reloadBtn.textContent = '\ud83d\udd04 Salva e Ricarica Stream';
+                    reloadBtn.style.cssText =
+                        'flex:1;padding:12px;border-radius:8px;border:2px solid rgba(255,255,255,0.12);' +
+                        'background:#107C10;color:#fff;font-size:15px;font-weight:700;cursor:pointer;';
+                    reloadBtn.addEventListener('click', function() {
+                        saveSettings();
+                        closeSettingsOverlay();
+                        window.location.reload();
+                    });
+
+                    var closeBtn = document.createElement('button');
+                    closeBtn.type = 'button';
+                    closeBtn.textContent = '\u2715 Chiudi';
+                    closeBtn.style.cssText =
+                        'padding:12px 24px;border-radius:8px;border:2px solid rgba(255,255,255,0.12);' +
+                        'background:#2d3036;color:#fff;font-size:15px;font-weight:700;cursor:pointer;';
+                    closeBtn.addEventListener('click', function() {
+                        closeSettingsOverlay();
+                    });
+
+                    actions.appendChild(reloadBtn);
+                    actions.appendChild(closeBtn);
+                    list.appendChild(actions);
+
+                    rowElements.push(reloadBtn);
+                    rowElements.push(closeBtn);
+
+                    if (selectedRowIdx >= rowElements.length) selectedRowIdx = 0;
+                    updateSelectionHighlight();
+                }
+
+                function activateSelectedRow(dir) {
+                    if (selectedRowIdx < SETTING_DEFS.length) {
+                        stepSetting(SETTING_DEFS[selectedRowIdx], dir || 1);
+                    } else {
+                        var el = rowElements[selectedRowIdx];
+                        if (el) el.click();
+                    }
+                }
+
+                function onSettingsKeyDown(e) {
+                    if (!settingsOpen) return;
+                    var code = e.keyCode || e.which;
+                    if (code === 38) { // ArrowUp
+                        e.preventDefault();
+                        e.stopPropagation();
+                        selectedRowIdx = (selectedRowIdx - 1 + rowElements.length) % rowElements.length;
+                        updateSelectionHighlight();
+                    } else if (code === 40) { // ArrowDown
+                        e.preventDefault();
+                        e.stopPropagation();
+                        selectedRowIdx = (selectedRowIdx + 1) % rowElements.length;
+                        updateSelectionHighlight();
+                    } else if (code === 37) { // ArrowLeft
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (selectedRowIdx < SETTING_DEFS.length) activateSelectedRow(-1);
+                    } else if (code === 39) { // ArrowRight
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (selectedRowIdx < SETTING_DEFS.length) activateSelectedRow(1);
+                    } else if (code === 13 || code === 32) { // Enter / Space
+                        e.preventDefault();
+                        e.stopPropagation();
+                        activateSelectedRow(1);
+                    } else if (code === 27) { // Escape
+                        e.preventDefault();
+                        e.stopPropagation();
+                        closeSettingsOverlay();
+                    }
+                }
+
+                function pollGamepadForSettings() {
+                    if (!settingsOpen) {
+                        gpPollId = null;
+                        return;
+                    }
+                    try {
+                        var pads = navigator.getGamepads ? navigator.getGamepads() : [];
+                        var now = performance.now();
+                        for (var i = 0; i < pads.length; i++) {
+                            var p = pads[i];
+                            if (!p || !p.buttons) continue;
+                            var pressed = function(idx) {
+                                return p.buttons[idx] && p.buttons[idx].pressed;
+                            };
+                            var justPressed = function(idx) {
+                                var cur = pressed(idx);
+                                var prev = !!gpPrevButtons[idx];
+                                gpPrevButtons[idx] = cur;
+                                return cur && !prev;
+                            };
+
+                            var up = pressed(12) || (p.axes && p.axes[1] < -0.55);
+                            var down = pressed(13) || (p.axes && p.axes[1] > 0.55);
+                            var left = pressed(14) || (p.axes && p.axes[0] < -0.55);
+                            var right = pressed(15) || (p.axes && p.axes[0] > 0.55);
+
+                            if ((up || down || left || right) && (now - gpLastNavTime > 190)) {
+                                gpLastNavTime = now;
+                                if (up) {
+                                    selectedRowIdx = (selectedRowIdx - 1 + rowElements.length) % rowElements.length;
+                                    updateSelectionHighlight();
+                                } else if (down) {
+                                    selectedRowIdx = (selectedRowIdx + 1) % rowElements.length;
+                                    updateSelectionHighlight();
+                                } else if (left && selectedRowIdx < SETTING_DEFS.length) {
+                                    activateSelectedRow(-1);
+                                } else if (right && selectedRowIdx < SETTING_DEFS.length) {
+                                    activateSelectedRow(1);
+                                }
+                            }
+                            if (justPressed(0)) activateSelectedRow(1); // A button
+                            if (justPressed(1)) { closeSettingsOverlay(); return; } // B button
+                        }
+                    } catch (e) {}
+                    gpPollId = requestAnimationFrame(pollGamepadForSettings);
+                }
+
+                function ensureSettingsOverlay() {
+                    var overlay = document.getElementById('xbox-tv-settings-overlay');
+                    if (overlay || !document.body) return overlay;
+
+                    overlay = document.createElement('div');
+                    overlay.id = 'xbox-tv-settings-overlay';
+                    overlay.style.cssText =
+                        'position:fixed;inset:0;z-index:2147483647;' +
+                        'background:rgba(0,0,0,0.78);display:none;' +
+                        'align-items:center;justify-content:center;font-family:sans-serif;';
+
+                    var card = document.createElement('div');
+                    card.style.cssText =
+                        'width:min(760px,92vw);max-height:88vh;background:#141619;' +
+                        'border:2px solid #107C10;border-radius:14px;padding:18px 20px;' +
+                        'display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(0,0,0,0.8);';
+
+                    var header = document.createElement('div');
+                    header.style.cssText =
+                        'display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px;';
+                    var hTitle = document.createElement('div');
+                    hTitle.textContent = 'Impostazioni Stream (Better xCloud)';
+                    hTitle.style.cssText = 'color:#fff;font-size:20px;font-weight:700;';
+                    var hSub = document.createElement('div');
+                    hSub.textContent = 'Frecce/D-Pad: regola  \u2022  Indietro: chiudi';
+                    hSub.style.cssText = 'color:#9aa4b2;font-size:12px;';
+                    header.appendChild(hTitle);
+                    header.appendChild(hSub);
+
+                    var list = document.createElement('div');
+                    list.id = 'xbox-tv-settings-list';
+                    list.style.cssText = 'overflow-y:auto;padding-right:4px;';
+
+                    card.appendChild(header);
+                    card.appendChild(list);
+                    overlay.appendChild(card);
+                    overlay.addEventListener('click', function(e) {
+                        if (e.target === overlay) closeSettingsOverlay();
+                    });
+                    document.body.appendChild(overlay);
+                    return overlay;
+                }
+
+                function openSettingsOverlay() {
+                    var overlay = ensureSettingsOverlay();
+                    if (!overlay) return;
+                    settingsOpen = true;
+                    selectedRowIdx = 0;
+                    gpPrevButtons = { 0: true, 1: true };
+                    renderSettingsRows();
+                    overlay.style.display = 'flex';
+                    if (rowElements[0]) {
+                        try { rowElements[0].focus(); } catch (e) {}
+                    }
+                    ensureGearButton();
+                    window.addEventListener('keydown', onSettingsKeyDown, true);
+                    if (!gpPollId) gpPollId = requestAnimationFrame(pollGamepadForSettings);
+                }
+
+                function closeSettingsOverlay() {
+                    settingsOpen = false;
+                    var overlay = document.getElementById('xbox-tv-settings-overlay');
+                    if (overlay) overlay.style.display = 'none';
+                    window.removeEventListener('keydown', onSettingsKeyDown, true);
+                    if (gpPollId) {
+                        cancelAnimationFrame(gpPollId);
+                        gpPollId = null;
+                    }
+                    ensureGearButton();
+                }
+
+                window.__xboxTvToggleSettings = function() {
+                    if (settingsOpen) closeSettingsOverlay();
+                    else openSettingsOverlay();
+                };
+                window.__xboxTvCloseSettingsIfOpen = function() {
+                    if (!settingsOpen) return false;
+                    closeSettingsOverlay();
+                    return true;
+                };
 
                 function onMediaEvent(e) {
                     var v = e && e.target;
@@ -1142,9 +1842,6 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         syncViewportMode();
-                    } else if (!v.paused) {
-                        // Pause background promo/splash trailers so menu scrolling stays responsive.
-                        try { v.pause(); } catch (err) {}
                     }
                 }
 
@@ -1156,7 +1853,8 @@ class MainActivity : AppCompatActivity() {
                     var head = document.head || document.getElementsByTagName('head')[0];
                     if (!head) return;
 
-                    ensureUiPerfStyle(head);
+                    syncUiPerfStyle(head);
+                    ensureGearButton();
 
                     var cfg = window.__xboxTvConfig || {
                         menuWidth: $TARGET_MENU_VIEWPORT_WIDTH,
@@ -1185,6 +1883,10 @@ class MainActivity : AppCompatActivity() {
 
                     var existingStyle = document.getElementById(STYLE_ID);
                     if (inGame) {
+                        var activeVideo = getActiveWebRtcVideo();
+                        var useWebGl = (settings.playerType !== 'video') && !glFailed && activeVideo != null;
+                        var videoFilterCss = useWebGl ? '' : getVideoPlayerFilterCss();
+
                         var desiredCss =
                             'video.' + PIXEL_CLASS + ' { ' +
                             'width: 1px !important; height: 1px !important; ' +
@@ -1197,7 +1899,8 @@ class MainActivity : AppCompatActivity() {
                             'max-width: 100vw !important; ' +
                             'max-height: 100vh !important; ' +
                             'object-fit: contain !important; ' +
-                            '}';
+                            '} ' +
+                            (videoFilterCss ? ('video:not(.' + PIXEL_CLASS + ') { ' + videoFilterCss + ' }') : '');
 
                         if (!existingStyle) {
                             var style = document.createElement('style');
@@ -1208,28 +1911,23 @@ class MainActivity : AppCompatActivity() {
                             existingStyle.textContent = desiredCss;
                         }
 
-                        var activeVideo = getActiveWebRtcVideo();
-                        var level = typeof window.__xboxTvSharpness === 'number'
-                            ? window.__xboxTvSharpness
-                            : $initialSharpness;
-                        if (activeVideo && getPreset(level).active) {
-                            startWebGlOverlay(activeVideo, level);
+                        if (useWebGl) {
+                            startWebGlOverlay(activeVideo);
                         } else {
                             stopWebGlOverlay();
                         }
                     } else {
                         stopWebGlOverlay();
+                        removeSvgSharpnessFilter();
                         if (existingStyle && existingStyle.parentNode) {
                             existingStyle.parentNode.removeChild(existingStyle);
                         }
                     }
+
+                    syncStatsTimer();
                 }
 
                 window.__xboxTvSyncMode = syncViewportMode;
-                window.__xboxTvSetSharpness = function(level) {
-                    window.__xboxTvSharpness = level;
-                    syncViewportMode();
-                };
 
                 function scheduleSync() {
                     if (syncTimer !== null) return;
@@ -1301,24 +1999,38 @@ class MainActivity : AppCompatActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (webView.canGoBack()) {
-                        webView.goBack()
-                    } else {
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastBackPressedTime <= BACK_PRESS_EXIT_WINDOW_MS) {
-                            finish()
-                        } else {
-                            lastBackPressedTime = now
-                            Toast.makeText(
-                                this@MainActivity,
-                                R.string.press_back_again_to_exit,
-                                Toast.LENGTH_SHORT
-                            ).show()
+                    if (::webView.isInitialized) {
+                        webView.evaluateJavascript(
+                            "(function(){ return (window.__xboxTvCloseSettingsIfOpen && window.__xboxTvCloseSettingsIfOpen()) ? 'closed' : 'pass'; })();"
+                        ) { result ->
+                            if (result != "\"closed\"") {
+                                performBackOrExit()
+                            }
                         }
+                    } else {
+                        performBackOrExit()
                     }
                 }
             }
         )
+    }
+
+    private fun performBackOrExit() {
+        if (::webView.isInitialized && webView.canGoBack()) {
+            webView.goBack()
+        } else {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastBackPressedTime <= BACK_PRESS_EXIT_WINDOW_MS) {
+                finish()
+            } else {
+                lastBackPressedTime = now
+                Toast.makeText(
+                    this,
+                    R.string.press_back_again_to_exit,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     private fun hideSystemBars() {
@@ -1388,10 +2100,6 @@ class MainActivity : AppCompatActivity() {
         private const val BACK_PRESS_EXIT_WINDOW_MS = 2_000L
         private const val LONG_PRESS_THRESHOLD_MS = 500L
         private const val BRIDGE_NAME = "XboxTvBridge"
-
-        private const val PREFS_NAME = "xbox_tv_prefs"
-        private const val KEY_VIDEO_FILTER = "video_filter_v4"
-        private const val DEFAULT_VIDEO_FILTER = 1
 
         private const val MIN_MBPS_FOR_1080P = 15
 
