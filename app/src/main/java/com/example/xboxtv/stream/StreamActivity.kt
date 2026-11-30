@@ -229,7 +229,14 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
                     }
                     val line = "RIS $res · FPS $fps · $mbps Mbps · DECODE $dec ms · PING $rtt ms · PERSI $lost · SCARTATI $dropped"
                     Log.i(STATS_TAG, line)
+                    val receiving = fps != "--" && fps != "0"
                     runOnUiThread {
+                        // The renderer reports its first frame only once: after a reconnect clear the
+                        // status overlay as soon as video frames are flowing again.
+                        if (receiving && status.text.isNotEmpty() &&
+                            (status.text.startsWith("Connesso") || status.text.startsWith("Riconnessione") ||
+                                status.text.startsWith("Connessione"))
+                        ) status.text = ""
                         statsView.visibility = if (settings.showStats) View.VISIBLE else View.GONE
                         statsView.text = line
                     }
