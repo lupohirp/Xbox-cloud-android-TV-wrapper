@@ -58,6 +58,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     private var firstFrame = false
     private var lastPadDeviceId = -1
     private var fillScreen = false
+    private var statsLogCount = 0
     /** Settings that only apply after reconnecting the WebRTC peer. */
     private var pendingReconnect = false
 
@@ -193,6 +194,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         "Provisioning" -> "Preparazione del server…"
         "ReadyToConnect" -> "Autenticazione…"
         "Provisioned" -> "Server pronto"
+        "Resuming" -> "Ripresa della partita in corso…"
         else -> q.state
     }
 
@@ -235,7 +237,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
                         }
                     }
                     val line = "RIS $res · FPS $fps · $mbps Mbps · DECODE $dec ms · PING $rtt ms · PERSI $lost · SCARTATI $dropped"
-                    Log.i(STATS_TAG, line)
+                    if (++statsLogCount % 10 == 0) Log.i(STATS_TAG, line)
                     val receiving = fps != "--" && fps != "0"
                     runOnUiThread {
                         // The renderer reports its first frame only once: after a reconnect clear the
@@ -290,7 +292,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
             pendingReconnect = true; showPauseMenu(i)
         }
         entries += (if (pendingReconnect) "⟳  Applica * (riconnetti stream)" else "⟳  Riconnetti stream") to { _ -> reconnect() }
-        entries += "✕  Esci dal gioco" to { i -> confirmExit(i) }
+        entries += "✕  Esci dallo stream" to { i -> confirmExit(i) }
 
         val message = "Tasto Stadia: apri/chiudi questo menu · * si applica con \"Riconnetti stream\""
         menu.show("Menu", message, entries.map { it.first }, cancelIndex = 0, initialIndex = index) { which ->
@@ -299,7 +301,12 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     }
 
     private fun confirmExit(returnIndex: Int) {
-        menu.show("Uscire dal gioco?", "La sessione cloud verrà chiusa.", listOf("Esci", "Annulla"), cancelIndex = 1) { which ->
+        menu.show(
+            "Uscire dallo stream?",
+            "La partita resta attiva qualche minuto sul server: rilanciando lo stesso gioco riprendi da dove eri. " +
+                "Per chiudere il gioco salvando, usa Guida Xbox → Esci.",
+            listOf("Esci", "Annulla"), cancelIndex = 1,
+        ) { which ->
             if (which == 0) finish() else showPauseMenu(returnIndex)
         }
     }
@@ -359,6 +366,8 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     }
 
     private var sessionCheckJob: Job? = null
+    /** True once the server reports the session gone (quit from the Xbox guide / expired). */
+    private var sessionEnded = false
 
     /**
      * The server closes the peer when the game is quit from the Xbox dialog or the session
@@ -371,6 +380,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
             val state = gssv.sessionState()
             Log.i(TAG, "session state after disconnect: $state")
             if (state == null || state == "Failed") {
+                sessionEnded = true
                 android.widget.Toast.makeText(this@StreamActivity, "Sessione di gioco terminata", android.widget.Toast.LENGTH_SHORT).show()
                 finish()
             } else if (peer != null) {
@@ -394,7 +404,11 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         runOnUiThread {
             gamepad.reset()
             val labels = buttons.ifEmpty { listOf("OK") }
-            menu.show(title.ifBlank { "Xbox" }, text, labels, cancelIndex.coerceIn(0, labels.size - 1)) { which -> complete(which) }
+            Log.i(TAG, "Xbox dialog: \"$title\" — \"$text\" buttons=$labels cancel=$cancelIndex")
+            menu.show(title.ifBlank { "Xbox" }, text, labels, cancelIndex.coerceIn(0, labels.size - 1)) { which ->
+                Log.i(TAG, "Xbox dialog answer: $which (${labels.getOrNull(which)})")
+                complete(which)
+            }
         }
     }
 
@@ -405,10 +419,11 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         statsJob?.cancel()
         peer?.close()
         peer = null
-        // Release the cloud console even though the activity scope is gone.
+        // Never DELETE the session here: tearing the console down right after a quit can cut the
+        // cloud-save sync. Leave it to expire on the server (or be resumed on next launch).
         if (::gssv.isInitialized) {
-            val api = gssv
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { api.stopSession() }
+            gssv.detach()
+            if (sessionEnded) gssv.forgetSession()
         }
         renderer.release()
         eglBase.release()

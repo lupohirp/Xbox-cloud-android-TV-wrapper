@@ -1,6 +1,8 @@
 package com.example.xboxtv.api
 
+import android.content.Context
 import android.util.Log
+import com.example.xboxtv.XboxTvApp
 import com.example.xboxtv.auth.AuthManager
 import com.example.xboxtv.settings.AppSettings
 import kotlinx.coroutines.delay
@@ -78,8 +80,57 @@ class GssvApi(
         return if (resource.isEmpty()) url else "$url/$resource"
     }
 
+    // ---------------------------------------------------------------- persisted session (resume)
+    private val prefs get() = XboxTvApp.instance.getSharedPreferences("xbox_session", Context.MODE_PRIVATE)
+
+    private fun persist(titleId: String) {
+        val path = sessionPath ?: return
+        prefs.edit().putString("titleId", titleId).putString("path", path)
+            .putString("host", sessionHost).putLong("at", System.currentTimeMillis()).apply()
+    }
+
+    /** Forget the persisted session (it ended on the server). */
+    fun forgetSession() = prefs.edit().clear().apply()
+
+    /** Stop local polling/keepalive but leave the cloud session alive so it can be resumed. */
+    fun detach() { stopped = true }
+
+    /** Re-attach to the still-running session of the same title (e.g. after the app was closed). */
+    private suspend fun tryResume(titleId: String, onQueue: (QueueInfo) -> Unit): JSONObject? {
+        val p = prefs
+        val savedTitle = p.getString("titleId", null) ?: return null
+        val savedPath = p.getString("path", null)
+        val savedHost = p.getString("host", null)
+        val age = System.currentTimeMillis() - p.getLong("at", 0)
+        if (savedPath == null || savedHost == null || age > RESUME_WINDOW_MS) { forgetSession(); return null }
+        if (savedTitle != titleId) {
+            // A different game is still allocated: release it before starting the new one.
+            sessionHost = savedHost; sessionPath = savedPath
+            runCatching { call(sessionUrl(), "DELETE") }
+            sessionPath = null
+            forgetSession()
+            return null
+        }
+        return try {
+            sessionHost = savedHost; sessionPath = savedPath
+            onQueue(QueueInfo("Resuming"))
+            waitState(titleId, onQueue)
+            val conf = Http.parseObject(call(sessionUrl("configuration")))
+            conf.optInt("keepAlivePulseInSeconds", 20).takeIf { it > 0 }?.let { keepAliveSeconds = maxOf(it, 5) }
+            persist(titleId)
+            Log.i(TAG, "resumed session $savedPath")
+            conf
+        } catch (e: Exception) {
+            Log.i(TAG, "persisted session not resumable: ${e.message}")
+            sessionPath = null
+            forgetSession()
+            null
+        }
+    }
+
     suspend fun startSession(titleId: String, onQueue: (QueueInfo) -> Unit): JSONObject {
         stopped = false
+        tryResume(titleId, onQueue)?.let { return it }
         val host = base()
         val osName = when (settings.resolution) {
             AppSettings.Resolution.R720 -> "android"
@@ -120,6 +171,7 @@ class GssvApi(
         )
         sessionHost = host
         sessionPath = res.getString("sessionPath")
+        persist(titleId)
         Log.i(TAG, "session started: $sessionPath")
         waitState(titleId, onQueue)
         val conf = Http.parseObject(call(sessionUrl("configuration")))
@@ -232,6 +284,7 @@ class GssvApi(
     }
 
     suspend fun keepAlive() {
+        prefs.edit().putLong("at", System.currentTimeMillis()).apply()
         runCatching { call(sessionUrl("keepalive"), "POST", "{}") }
             .onFailure { Log.w(TAG, "keepalive failed: ${it.message}") }
     }
@@ -243,5 +296,9 @@ class GssvApi(
         sessionPath = null
     }
 
-    companion object { private const val TAG = "XboxTvGssv" }
+    companion object {
+        private const val TAG = "XboxTvGssv"
+        /** How long after the last keepalive we try to re-attach to a session. */
+        private const val RESUME_WINDOW_MS = 15 * 60_000L
+    }
 }
