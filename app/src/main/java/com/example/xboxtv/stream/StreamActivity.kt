@@ -348,9 +348,33 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         runOnUiThread {
             when (state) {
                 PeerConnection.PeerConnectionState.CONNECTED -> if (!firstFrame) status.text = "Connesso, attendo il video…"
-                PeerConnection.PeerConnectionState.FAILED -> status.text = "Connessione persa.\nApri il menu (Indietro) → Riconnetti stream."
-                PeerConnection.PeerConnectionState.DISCONNECTED -> status.text = "Connessione instabile…"
+                PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> checkSessionEnded()
+                PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                    status.text = "Connessione instabile…"
+                    checkSessionEnded()
+                }
                 else -> {}
+            }
+        }
+    }
+
+    private var sessionCheckJob: Job? = null
+
+    /**
+     * The server closes the peer when the game is quit from the Xbox dialog or the session
+     * expires: in that case go back home instead of reporting a network error.
+     */
+    private fun checkSessionEnded() {
+        if (sessionCheckJob?.isActive == true || !::gssv.isInitialized || isFinishing) return
+        sessionCheckJob = lifecycleScope.launch {
+            delay(1500)
+            val state = gssv.sessionState()
+            Log.i(TAG, "session state after disconnect: $state")
+            if (state == null || state == "Failed") {
+                android.widget.Toast.makeText(this@StreamActivity, "Sessione di gioco terminata", android.widget.Toast.LENGTH_SHORT).show()
+                finish()
+            } else if (peer != null) {
+                status.text = "Connessione persa.\nApri il menu (Indietro / View+Menu) → Riconnetti stream."
             }
         }
     }

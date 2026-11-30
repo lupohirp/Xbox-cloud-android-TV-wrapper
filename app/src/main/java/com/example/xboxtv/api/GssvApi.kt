@@ -219,6 +219,18 @@ class GssvApi(
         throw IllegalStateException("Timeout candidati ICE")
     }
 
+    /** Current session state, or null if the session no longer exists (quit / expired). */
+    suspend fun sessionState(): String? {
+        if (sessionPath == null) return null
+        return try {
+            Http.parseObject(call(sessionUrl("state"))).optString("state").ifBlank { null }
+        } catch (e: HttpException) {
+            if (e.code == 404 || e.code == 410) null else "Unknown"
+        } catch (e: Exception) {
+            "Unknown"
+        }
+    }
+
     suspend fun keepAlive() {
         runCatching { call(sessionUrl("keepalive"), "POST", "{}") }
             .onFailure { Log.w(TAG, "keepalive failed: ${it.message}") }
