@@ -3,6 +3,7 @@
     <string name="app_name">Xbox Cloud TV</string>
     <string name="press_back_again_to_exit">Premi di nuovo Indietro per uscire</string>
     <string name="stream_resolution_toast">Stream: %1$dx%2$d (Auto: %3$s)</string>
+    <string name="decoder_lost_toast">Decoder video perso: player Video e ricarico lo stream</string>
     <string name="sharpness_toast">Filtro video: %1$s</string>
     <string name="sharpness_off">Nativo 60fps (1080p-HQ Puro)</string>
     <string name="sharpness_low">WebGL2 CAS 60fps (Better xCloud)</string>

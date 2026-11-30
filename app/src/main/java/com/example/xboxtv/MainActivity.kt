@@ -12,11 +12,13 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -79,6 +81,9 @@ class MainActivity : AppCompatActivity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+
+        // Remote inspection via chrome://inspect (adb) to debug streams on the TV.
+        WebView.setWebContentsDebuggingEnabled(true)
 
         setContentView(R.layout.activity_main)
         webView = findViewById(R.id.webView)
@@ -341,6 +346,15 @@ class MainActivity : AppCompatActivity() {
                     handleWebPermissionRequest(permissionRequest)
                 }
             }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                val msg = consoleMessage?.message() ?: return true
+                // Forward only our own diagnostics to logcat (adb logcat -s XboxTvJs).
+                if (msg.startsWith(JS_LOG_PREFIX)) {
+                    Log.i(JS_LOG_TAG, msg)
+                }
+                return true
+            }
         }
     }
 
@@ -515,6 +529,14 @@ class MainActivity : AppCompatActivity() {
                     console.info = noop;
                     console.debug = noop;
                 } catch (e) {}
+
+                // Diagnostics forwarded to logcat (tag XboxTvJs) by onConsoleMessage.
+                var nativeWarn = console.warn ? console.warn.bind(console) : function() {};
+                function xlog() {
+                    try {
+                        nativeWarn('[xboxtv] ' + Array.prototype.slice.call(arguments).join(' '));
+                    } catch (e) {}
+                }
 
                 var SETTINGS_KEY = 'xbox_tv_bx_settings_v3';
                 var DEFAULT_SETTINGS = {
@@ -1174,6 +1196,7 @@ class MainActivity : AppCompatActivity() {
                             'object-fit:contain;pointer-events:none;display:none;';
                         glCanvas.addEventListener('webglcontextlost', function(e) {
                             e.preventDefault();
+                            xlog('webglcontextlost: overlay WebGL fermato');
                             stopWebGlOverlay();
                         });
                         glCanvas.addEventListener('webglcontextrestored', function() {
@@ -1254,6 +1277,7 @@ class MainActivity : AppCompatActivity() {
                                 }
                                 lastDrawTime = ts;
                             } catch (err) {
+                                xlog('errore render WebGL:', err && err.message);
                                 glFailed = true;
                                 stopWebGlOverlay();
                             }
@@ -1294,12 +1318,24 @@ class MainActivity : AppCompatActivity() {
                     head.appendChild(perfStyle);
                 }
 
-                // ====== Live Stream Stats HUD ======
+                // ====== Live Stream Stats HUD + Decoder Watchdog ======
+                // Runs at 1 Hz while in game (even with the HUD hidden): feeds the HUD,
+                // logs detailed WebRTC stats to logcat every 5 s / on resolution change,
+                // and recovers from a lost hardware decoder (WebView has no software H.264
+                // fallback, so a GPU context loss leaves the stream black forever).
                 var statsTimer = null;
                 var prevBytes = 0;
                 var prevDecodeTime = 0;
                 var prevFramesDecoded = 0;
                 var prevStatsTs = 0;
+                var stallSince = 0;
+                var stallBytesStart = 0;
+                var lastStatsLogTs = 0;
+                var lastLoggedFrameRes = '';
+                var RECOVERY_KEY = 'xbox_tv_decoder_recovery_ts';
+                var RECOVERY_COOLDOWN_MS = 90000;
+                var STALL_TIMEOUT_MS = 3000;
+                var STALL_MIN_BYTES = 150000;
 
                 function ensureStatsBar() {
                     var bar = document.getElementById('xbox-tv-stats-bar');
@@ -1317,67 +1353,153 @@ class MainActivity : AppCompatActivity() {
                     return bar;
                 }
 
-                function updateStatsBar() {
-                    var bar = ensureStatsBar();
-                    if (!bar) return;
-                    if (!settings.showStats || !isInGame()) {
-                        bar.style.display = 'none';
+                function recoverFromDecoderLoss(reason) {
+                    var now = Date.now();
+                    var last = 0;
+                    try {
+                        last = parseInt(window.sessionStorage.getItem(RECOVERY_KEY) || '0', 10) || 0;
+                    } catch (e) {}
+                    xlog('decoder perso:', reason, '| player=' + settings.playerType);
+                    if (now - last < RECOVERY_COOLDOWN_MS) {
+                        xlog('recovery gia tentato da meno di 90s: nessun reload automatico');
                         return;
                     }
-                    bar.style.display = 'block';
+                    try { window.sessionStorage.setItem(RECOVERY_KEY, String(now)); } catch (e) {}
+                    if (settings.playerType !== 'video') {
+                        // WebGL frame copies are what kill the decoder on low-RAM Mali TVs.
+                        settings.playerType = 'video';
+                        saveSettings();
+                    }
+                    try {
+                        if (window.$BRIDGE_NAME && window.$BRIDGE_NAME.onDecoderLost) {
+                            window.$BRIDGE_NAME.onDecoderLost();
+                        }
+                    } catch (e) {}
+                    setTimeout(function() { window.location.reload(); }, 400);
+                }
+
+                function updateStatsBar() {
+                    var showBar = settings.showStats && isInGame();
+                    var bar = ensureStatsBar();
+                    if (bar && !showBar) bar.style.display = 'none';
+
                     var v = getActiveWebRtcVideo();
                     var resStr = (v && v.videoWidth > 0) ? (v.videoWidth + 'x' + v.videoHeight) : '--';
                     var pc = trackedPeerConnections.length ? trackedPeerConnections[trackedPeerConnections.length - 1] : null;
                     if (!pc || typeof pc.getStats !== 'function') {
-                        bar.textContent = 'RIS: ' + resStr + ' | Player: ' + settings.playerType;
+                        if (bar && showBar) {
+                            bar.style.display = 'block';
+                            bar.textContent = 'RIS: ' + resStr + ' | Player: ' + settings.playerType;
+                        }
                         return;
                     }
                     pc.getStats().then(function(report) {
-                        var fpsStr = '--';
-                        var bitrateStr = '--';
-                        var decodeStr = '--';
-                        var pingStr = '--';
-                        var nowMs = performance.now();
-
+                        var vin = null;
+                        var rttMs = null;
                         report.forEach(function(stat) {
                             if (stat.type === 'inbound-rtp' && (stat.kind === 'video' || stat.mediaType === 'video')) {
-                                if (typeof stat.framesPerSecond === 'number') {
-                                    fpsStr = Math.round(stat.framesPerSecond) + '';
-                                }
-                                if (typeof stat.bytesReceived === 'number' && prevStatsTs > 0 && nowMs > prevStatsTs) {
-                                    var mbps = ((stat.bytesReceived - prevBytes) * 8) / ((nowMs - prevStatsTs) * 1000);
-                                    if (mbps >= 0) bitrateStr = mbps.toFixed(1) + ' Mbps';
-                                }
-                                if (typeof stat.totalDecodeTime === 'number' && typeof stat.framesDecoded === 'number' &&
-                                    stat.framesDecoded > prevFramesDecoded && prevStatsTs > 0) {
-                                    var dtMs = ((stat.totalDecodeTime - prevDecodeTime) * 1000) / (stat.framesDecoded - prevFramesDecoded);
-                                    if (dtMs >= 0) decodeStr = dtMs.toFixed(1) + ' ms';
-                                }
-                                prevBytes = stat.bytesReceived || 0;
-                                prevDecodeTime = stat.totalDecodeTime || 0;
-                                prevFramesDecoded = stat.framesDecoded || 0;
-                                prevStatsTs = nowMs;
+                                vin = stat;
                             } else if (stat.type === 'candidate-pair' && stat.state === 'succeeded' &&
-                                (stat.nominated || typeof stat.currentRoundTripTime === 'number')) {
-                                if (typeof stat.currentRoundTripTime === 'number') {
-                                    pingStr = Math.round(stat.currentRoundTripTime * 1000) + ' ms';
-                                }
+                                typeof stat.currentRoundTripTime === 'number') {
+                                rttMs = Math.round(stat.currentRoundTripTime * 1000);
                             }
                         });
 
-                        bar.textContent =
-                            'RIS: ' + resStr +
-                            ' | FPS: ' + fpsStr +
-                            ' | BITRATE: ' + bitrateStr +
-                            ' | DECODE: ' + decodeStr +
-                            ' | PING: ' + pingStr;
+                        var nowMs = performance.now();
+                        var fpsStr = '--';
+                        var bitrateStr = '--';
+                        var decodeStr = '--';
+                        var mbps = null;
+                        var decodeMs = null;
+
+                        if (vin) {
+                            var bytes = vin.bytesReceived || 0;
+                            var decoded = vin.framesDecoded || 0;
+                            var decodeTime = vin.totalDecodeTime || 0;
+
+                            if (typeof vin.framesPerSecond === 'number') {
+                                fpsStr = Math.round(vin.framesPerSecond) + '';
+                            }
+                            if (prevStatsTs > 0 && nowMs > prevStatsTs && bytes >= prevBytes) {
+                                mbps = ((bytes - prevBytes) * 8) / ((nowMs - prevStatsTs) * 1000);
+                                bitrateStr = mbps.toFixed(1) + ' Mbps';
+                            }
+                            if (prevStatsTs > 0 && decoded > prevFramesDecoded) {
+                                decodeMs = ((decodeTime - prevDecodeTime) * 1000) / (decoded - prevFramesDecoded);
+                                if (decodeMs >= 0) decodeStr = decodeMs.toFixed(1) + ' ms';
+                            }
+
+                            // Watchdog: packets keep arriving but nothing gets decoded.
+                            if (prevStatsTs > 0 && decoded === prevFramesDecoded && bytes > prevBytes) {
+                                if (!stallSince) {
+                                    stallSince = nowMs;
+                                    stallBytesStart = prevBytes;
+                                } else if (nowMs - stallSince >= STALL_TIMEOUT_MS &&
+                                    bytes - stallBytesStart >= STALL_MIN_BYTES) {
+                                    stallSince = 0;
+                                    recoverFromDecoderLoss(
+                                        'framesDecoded fermo a ' + decoded + ' con ' +
+                                        Math.round((bytes - stallBytesStart) / 1024) + ' KB ricevuti, dec=' +
+                                        (vin.decoderImplementation || '?'));
+                                }
+                            } else {
+                                stallSince = 0;
+                            }
+
+                            var frameRes = (vin.frameWidth || 0) + 'x' + (vin.frameHeight || 0);
+                            var resChanged = frameRes !== lastLoggedFrameRes;
+                            if (resChanged || nowMs - lastStatsLogTs >= 5000) {
+                                lastStatsLogTs = nowMs;
+                                lastLoggedFrameRes = frameRes;
+                                var jbMs = (vin.jitterBufferEmittedCount > 0)
+                                    ? Math.round(vin.jitterBufferDelay / vin.jitterBufferEmittedCount * 1000)
+                                    : null;
+                                xlog((resChanged ? 'RES ' : 'stats ') + JSON.stringify({
+                                    res: frameRes,
+                                    fps: vin.framesPerSecond,
+                                    mbps: mbps !== null ? +mbps.toFixed(2) : null,
+                                    decMs: decodeMs !== null ? +decodeMs.toFixed(1) : null,
+                                    rttMs: rttMs,
+                                    lost: vin.packetsLost,
+                                    jitMs: typeof vin.jitter === 'number' ? Math.round(vin.jitter * 1000) : null,
+                                    jbMs: jbMs,
+                                    dropped: vin.framesDropped,
+                                    decoded: decoded,
+                                    freezes: vin.freezeCount,
+                                    nack: vin.nackCount,
+                                    pli: vin.pliCount,
+                                    fir: vin.firCount,
+                                    dec: vin.decoderImplementation,
+                                    pwrEff: vin.powerEfficientDecoder,
+                                    player: settings.playerType,
+                                    sharp: settings.sharpness
+                                }));
+                            }
+
+                            prevBytes = bytes;
+                            prevDecodeTime = decodeTime;
+                            prevFramesDecoded = decoded;
+                            prevStatsTs = nowMs;
+                        }
+
+                        if (bar && showBar) {
+                            bar.style.display = 'block';
+                            bar.textContent =
+                                'RIS: ' + resStr +
+                                ' | FPS: ' + fpsStr +
+                                ' | BITRATE: ' + bitrateStr +
+                                ' | DECODE: ' + decodeStr +
+                                ' | PING: ' + (rttMs !== null ? rttMs + ' ms' : '--');
+                        }
                     }).catch(function() {});
                 }
 
                 function syncStatsTimer() {
-                    if (settings.showStats && isInGame()) {
+                    if (isInGame()) {
                         if (!statsTimer) {
                             prevStatsTs = 0;
+                            stallSince = 0;
+                            lastLoggedFrameRes = '';
                             statsTimer = setInterval(updateStatsBar, 1000);
                         }
                         updateStatsBar();
@@ -1402,7 +1524,7 @@ class MainActivity : AppCompatActivity() {
                     {
                         key: 'playerType',
                         label: 'Player Video',
-                        hint: 'Compatibile TV evita schermata bianca su Bravia',
+                        hint: 'WebGL2 usa piu RAM/GPU: se il video si perde torna da solo a Video',
                         options: [
                             { v: 'video', t: 'Video (Default)' },
                             { v: 'webgl2_compat', t: 'WebGL2 CAS (Compatibile TV)' },
@@ -2132,9 +2254,22 @@ class MainActivity : AppCompatActivity() {
                 ).show()
             }
         }
+
+        @JavascriptInterface
+        fun onDecoderLost() {
+            runOnUiThread {
+                Toast.makeText(
+                    this@MainActivity,
+                    R.string.decoder_lost_toast,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     companion object {
+        private const val JS_LOG_TAG = "XboxTvJs"
+        private const val JS_LOG_PREFIX = "[xboxtv]"
         private const val XBOX_CLOUD_URL = "https://play.xbox.com"
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
