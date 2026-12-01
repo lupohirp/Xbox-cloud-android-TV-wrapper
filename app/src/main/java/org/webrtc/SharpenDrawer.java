@@ -6,11 +6,11 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Video drawer with contrast-adaptive sharpening (AMD CAS-style).
+ * Video drawer with FSR 1 RCAS sharpening (and an EASU/GSR-style upscaler below screen size).
  *
  * Two passes, because sampling the decoder's external OES (YUV) texture is expensive on Mali
  * GPUs: pass 1 copies the OES frame once into an RGBA framebuffer texture; pass 2 runs the
- * 5-tap CAS shader on that regular 2D texture straight to the screen (or, when the frame is
+ * 5-tap RCAS shader on that regular 2D texture straight to the screen (or, when the frame is
  * smaller than the screen, an FSR/GSR-style edge-directed upscaler). With strength 0 the
  * frame is drawn directly (identical to the default drawer).
  *
@@ -18,24 +18,37 @@ import java.util.Map;
  */
 public class SharpenDrawer implements RendererCommon.GlDrawer {
 
+    /**
+     * AMD FidelityFX FSR 1 RCAS (robust contrast-adaptive sharpening), the sharpening half of FSR:
+     * per-channel negative lobe limited so the result never leaves the local min/max (no halos),
+     * plus FSR's noise term that backs off on isolated pixels (compression noise / blocks).
+     * `sharpness` 0..1 maps to FSR's 2..0 stops (1 = maximum sharpness).
+     */
     private static final String CAS_FRAGMENT =
         "uniform vec2 texelSize;\n"
             + "uniform float sharpness;\n"
+            + "float luma2(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n"
             + "void main() {\n"
-            + "  vec4 center = sample(tc);\n"
-            + "  vec3 c = center.rgb;\n"
-            + "  vec3 n = sample(tc + vec2(0.0, -texelSize.y)).rgb;\n"
-            + "  vec3 s = sample(tc + vec2(0.0, texelSize.y)).rgb;\n"
-            + "  vec3 w = sample(tc + vec2(-texelSize.x, 0.0)).rgb;\n"
-            + "  vec3 e = sample(tc + vec2(texelSize.x, 0.0)).rgb;\n"
-            + "  vec3 mn = min(c, min(min(n, s), min(w, e)));\n"
-            + "  vec3 mx = max(c, max(max(n, s), max(w, e)));\n"
-            + "  vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);\n"
-            + "  amp = sqrt(amp);\n"
-            + "  float peak = -1.0 / mix(8.0, 5.0, sharpness);\n"
-            + "  vec3 wgt = amp * peak;\n"
-            + "  vec3 outc = (c + (n + s + w + e) * wgt) / (1.0 + 4.0 * wgt);\n"
-            + "  gl_FragColor = vec4(clamp(outc, 0.0, 1.0), 1.0);\n"
+            + "  vec3 b = sample(tc + vec2(0.0, -texelSize.y)).rgb;\n"
+            + "  vec3 d = sample(tc + vec2(-texelSize.x, 0.0)).rgb;\n"
+            + "  vec3 e = sample(tc).rgb;\n"
+            + "  vec3 f = sample(tc + vec2(texelSize.x, 0.0)).rgb;\n"
+            + "  vec3 h = sample(tc + vec2(0.0, texelSize.y)).rgb;\n"
+            + "  float bL = luma2(b); float dL = luma2(d); float eL = luma2(e);\n"
+            + "  float fL = luma2(f); float hL = luma2(h);\n"
+            + "  float range = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);\n"
+            + "  float nz = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(range, 0.0001), 0.0, 1.0);\n"
+            + "  nz = -0.5 * nz + 1.0;\n"
+            + "  vec3 mn4 = min(min(b, d), min(f, h));\n"
+            + "  vec3 mx4 = max(max(b, d), max(f, h));\n"
+            + "  vec3 hitMin = mn4 / max(4.0 * mx4, vec3(0.0001));\n"
+            + "  vec3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-0.0001));\n"
+            + "  vec3 lobeRGB = max(-hitMin, hitMax);\n"
+            + "  float lobe = max(-0.1875, min(max(max(lobeRGB.r, lobeRGB.g), lobeRGB.b), 0.0))\n"
+            + "    * exp2(-(1.0 - sharpness) * 2.0);\n"
+            + "  lobe *= nz;\n"
+            + "  vec3 c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
+            + "  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
             + "}\n";
 
     /**
