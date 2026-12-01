@@ -34,7 +34,21 @@
         var k2 = ls.key(j);
         if (k2 && /-(refreshtoken|accesstoken)-/i.test(k2)) { ls.removeItem(k2); dropped++; }
       }
-      console.log('[xboxtv] renew: dropped ' + dropped + ' cached MSAL tokens');
+      // The web app also caches its Xbox (XSTS) tokens in localStorage "Auth.User.*" and in
+      // XBXXtk* cookies; while those are valid it never asks MSAL.js, so no renewal happens.
+      for (var u = ls.length - 1; u >= 0; u--) {
+        var k3 = ls.key(u);
+        if (k3 && k3.indexOf('Auth.User.') === 0) { ls.removeItem(k3); dropped++; }
+      }
+      var exp = '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+      document.cookie.split(';').forEach(function (c) {
+        var name = c.split('=')[0].trim();
+        if (name.indexOf('XBXXtk') !== 0 && name !== 'xbl_pa') return;
+        ['', '; domain=.xbox.com', '; domain=' + location.hostname, '; domain=.' + location.hostname]
+          .forEach(function (d) { document.cookie = name + exp + d; });
+        dropped++;
+      });
+      console.log('[xboxtv] renew: dropped ' + dropped + ' cached tokens');
     } catch (e) {}
   }
   dropCachedTokens();
