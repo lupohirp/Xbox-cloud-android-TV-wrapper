@@ -47,11 +47,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             + "  float hitMax = (2.0 - mx) / min(4.0 * mn - 8.0, -0.0001);\n"
             + "  float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
             + "  vec3 c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
-            // Per-channel limit (as in FSR's per-channel RCAS): with a luma lobe a single channel
-            // could overshoot on bright coloured edges and clip to white.
-            + "  vec3 lo = min(min(min(b, d), min(f, h)), e);\n"
-            + "  vec3 hi = max(max(max(b, d), max(f, h)), e);\n"
-            + "  gl_FragColor = vec4(clamp(c, lo, hi), 1.0);\n"
+            + "  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
             + "}\n";
 
     private static final float[] IDENTITY = {
