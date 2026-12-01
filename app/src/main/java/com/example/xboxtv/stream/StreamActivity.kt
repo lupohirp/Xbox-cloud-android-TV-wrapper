@@ -175,13 +175,22 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
             }
         }, EglBase.CONFIG_PLAIN, sharpen)
         applyScaling()
-        renderer.setEnableHardwareScaler(true)
+        applyScalerMode()
 
         val titleId = intent.getStringExtra(EXTRA_TITLE_ID) ?: return finish()
         val name = intent.getStringExtra(EXTRA_TITLE_NAME) ?: titleId
         status.text = "Avvio di $name…"
         gssv = GssvApi(Http.client, app.auth, settings)
         lifecycleScope.launch { start(titleId) }
+    }
+
+    /**
+     * Sharpening off: the surface takes the stream size and the display hardware scales it (cheapest).
+     * Sharpening on: the surface stays at the screen size (1920x1080 on Google TV), so the CAS shader
+     * upscales and sharpens in one pass ("FSR-like" for 720p streams; pure sharpening at 1080p).
+     */
+    private fun applyScalerMode() {
+        renderer.setEnableHardwareScaler(settings.sharpness == 0)
     }
 
     private fun applyScaling() {
@@ -336,6 +345,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         entries += "Nitidezza: ${if (settings.sharpness == 0) "OFF" else "${settings.sharpness}/10"}" to { i ->
             settings.sharpness = if (settings.sharpness >= 10) 0 else (settings.sharpness / 2 + 1) * 2
             sharpen.strength = settings.sharpness / 10f
+            applyScalerMode()
             showPauseMenu(i)
         }
         entries += "Statistiche: ${onOff(settings.showStats)}" to { i -> settings.showStats = !settings.showStats; showPauseMenu(i) }
@@ -479,6 +489,21 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     }
 
     override fun onLog(line: String) {}
+
+    override fun onSystemNotification(target: String, content: String) {
+        Log.i(TAG, "system notification $target: ${content.take(300)}")
+        if (target != "ShowGameTimeNotification") return
+        val o = runCatching { org.json.JSONObject(content) }.getOrNull() ?: return
+        val left = sequenceOf("SecondsLeft", "secondsLeft", "RemainingTimeInSeconds", "remainingTimeInSeconds")
+            .firstOrNull { o.has(it) }?.let { o.optInt(it, -1) } ?: -1
+        if (left < 0) return
+        val text = when {
+            left >= 3600 -> "Tempo di gioco rimasto: ${left / 3600} h ${(left % 3600) / 60} min"
+            left >= 60 -> "Tempo di gioco rimasto: ${(left + 59) / 60} min"
+            else -> "Tempo di gioco quasi esaurito: $left s"
+        }
+        runOnUiThread { showHint(text) }
+    }
 
     override fun onServerDisconnect(reason: String) {
         Log.i(TAG, "server initiated disconnect: $reason")

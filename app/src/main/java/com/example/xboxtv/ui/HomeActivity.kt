@@ -176,10 +176,13 @@ private fun HomeScreen(vm: HomeViewModel, onOpen: (GameItem) -> Unit, onSearch: 
             }
         }
     }
+    // Grab initial focus once; a background refresh must not yank focus back to the first card.
+    var initialFocusDone by remember { mutableStateOf(false) }
     LaunchedEffect(vm.rows) {
-        if (vm.rows.isNotEmpty()) {
+        if (vm.rows.isNotEmpty() && !initialFocusDone) {
             focused = focused ?: vm.rows.first().items.firstOrNull()
             runCatching { firstCard.requestFocus() }
+            initialFocusDone = true
         }
     }
 }
@@ -192,6 +195,10 @@ private fun TopBar(vm: HomeViewModel, onSearch: () -> Unit, onSettings: () -> Un
         }
         Spacer(Modifier.width(12.dp))
         Text("Cloud Gaming", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        if (vm.refreshing) {
+            Spacer(Modifier.width(14.dp))
+            Text("aggiornamento…", color = Color(0xFF9AA4B2), fontSize = 13.sp)
+        }
         Spacer(Modifier.weight(1f))
         PillButton("Cerca", onSearch)
         Spacer(Modifier.width(12.dp))

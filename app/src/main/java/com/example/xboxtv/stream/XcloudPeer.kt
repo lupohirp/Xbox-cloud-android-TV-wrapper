@@ -55,6 +55,8 @@ class XcloudPeer(
         fun onLog(line: String)
         /** The server ended the session (game quit from the Xbox guide, idle timeout, ...). */
         fun onServerDisconnect(reason: String)
+        /** Fire-and-forget system UI notification (e.g. remaining game time on free tiers). */
+        fun onSystemNotification(target: String, content: String)
     }
 
     private val factory: PeerConnectionFactory
@@ -307,7 +309,9 @@ class XcloudPeer(
             "Message" -> {
                 // Fire-and-forget: nothing required; acknowledge unknown targets.
                 val target = msg.optString("target")
-                if (!target.startsWith("/streaming/properties") && !target.startsWith("/streaming/touchcontrols")) {
+                if (target.startsWith("/streaming/systemUi/messages/")) {
+                    listener.onSystemNotification(target.substringAfterLast('/'), msg.optString("content"))
+                } else if (!target.startsWith("/streaming/properties") && !target.startsWith("/streaming/touchcontrols")) {
                     sendText("message", JSONObject().put("type", "Unhandled").put("id", msg.optString("id"))
                         .put("target", target).put("cv", incrementCv(msg.optString("cv"))).toString())
                 }

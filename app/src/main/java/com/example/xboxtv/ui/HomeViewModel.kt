@@ -36,11 +36,26 @@ class HomeViewModel : ViewModel() {
         private set
     var profile by mutableStateOf<Profile?>(null)
         private set
+    /** True while fresh data is fetched behind cached content. */
+    var refreshing by mutableStateOf(false)
+        private set
 
-    init { load() }
+    private val cache = HomeCache(app)
+
+    init {
+        cache.load()?.let { snap ->
+            rows = snap.rows
+            allGames = snap.allGames
+            profile = snap.profile
+            loading = false
+        }
+        load()
+    }
 
     fun load() {
-        loading = true
+        val hasCache = rows.isNotEmpty()
+        loading = !hasCache
+        refreshing = hasCache
         error = null
         viewModelScope.launch {
             try {
@@ -85,21 +100,29 @@ class HomeViewModel : ViewModel() {
 
                 if (playable.isNotEmpty()) out += HomeRow("Tutti i giochi (A-Z)", playable)
 
-                allGames = playable
-                rows = out
-                profile = profileJob.await()
-                if (out.isEmpty()) error = "Nessun gioco disponibile per il tuo account."
+                val freshProfile = profileJob.await() ?: profile
+                if (out.isEmpty() && !hasCache) error = "Nessun gioco disponibile per il tuo account."
+                if (out.isNotEmpty()) {
+                    // Only swap the content if it changed, to avoid disturbing navigation.
+                    if (signature(out) != signature(rows)) rows = out
+                    allGames = playable
+                    cache.save(out, playable, freshProfile)
+                }
+                profile = freshProfile
             } catch (e: NotLoggedInException) {
                 needsLogin = true
             } catch (e: Exception) {
                 Log.e("XboxTvHome", "load failed", e)
                 if (e.message?.contains("invalid_grant") == true) needsLogin = true
-                else error = "Errore di caricamento: ${e.message}"
+                else if (!hasCache) error = "Errore di caricamento: ${e.message}"
             } finally {
                 loading = false
+                refreshing = false
             }
         }
     }
+
+    private fun signature(r: List<HomeRow>) = r.joinToString("|") { row -> row.title + ":" + row.items.joinToString(",") { it.product.productId } }
 
     fun search(query: String): List<GameItem> {
         val q = query.trim().lowercase()
