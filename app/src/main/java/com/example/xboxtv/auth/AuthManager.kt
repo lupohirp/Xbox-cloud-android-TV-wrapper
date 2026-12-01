@@ -43,9 +43,16 @@ class AuthManager(private val store: TokenStore, private val client: OkHttpClien
         return System.currentTimeMillis() - m.obtainedAtMs > RENEW_AFTER_MS
     }
 
+    /**
+     * The default streaming region in the gssv login response follows the caller's public IP.
+     * A token cached while e.g. a VPN was on would keep sending sessions to a far region, so the
+     * first call of every app process logs in again.
+     */
+    @Volatile private var gssvRefreshedThisProcess = false
+
     suspend fun gssv(forceRefresh: Boolean = false): TokenStore.Gssv = mutex.withLock {
         val cached = store.gssv
-        if (!forceRefresh && cached != null && cached.isValid()) return cached
+        if (!forceRefresh && gssvRefreshedThisProcess && cached != null && cached.isValid()) return cached
         val xsts = xsts("http://gssv.xboxlive.com/")
         // Game Pass accounts use "xgpuweb"; free-with-ads accounts use "xgpuwebf2p".
         val offerings = listOfNotNull(cached?.offering, "xgpuweb", "xgpuwebf2p").distinct()
@@ -54,7 +61,8 @@ class AuthManager(private val store: TokenStore, private val client: OkHttpClien
             try {
                 val fresh = loginGssv(xsts.token, offering)
                 store.gssv = fresh
-                Log.i(TAG, "gssv login ok offering=$offering")
+                gssvRefreshedThisProcess = true
+                Log.i(TAG, "gssv login ok offering=$offering region=${android.net.Uri.parse(fresh.baseUri).host}")
                 return fresh
             } catch (e: Exception) {
                 Log.w(TAG, "gssv login failed offering=$offering: ${e.message}")
