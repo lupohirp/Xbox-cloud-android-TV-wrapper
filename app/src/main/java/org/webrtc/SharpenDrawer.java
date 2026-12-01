@@ -60,7 +60,9 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             + "  highp vec2 p = (gl_FragCoord.xy - view.xy) * view.zw - 0.5;\n"
             + "  highp vec2 ip = floor(p);\n"
             + "  highp vec2 f = p - ip;\n"
-            + "  vec3 color = sample((p + 0.5) * srcSize.zw).rgb;\n"
+            // Bilinear base from `tc`: it must be used, or the compiler drops the vertex
+            // shader's tex_mat uniform and GlGenericDrawer throws "Could not locate uniform".
+            + "  vec3 color = sample(tc).rgb;\n"
             + "  float a = fetchG(ip);\n"
             + "  float b = fetchG(ip + vec2(1.0, 0.0));\n"
             + "  float c = fetchG(ip + vec2(0.0, 1.0));\n"
