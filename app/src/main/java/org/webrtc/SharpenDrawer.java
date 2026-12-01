@@ -68,6 +68,10 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
         callbacks.strength = Math.max(0f, Math.min(1f, strength));
     }
 
+    public float getStrength() {
+        return callbacks.strength;
+    }
+
     /** Second pass: RCAS from the RGBA copy to the screen. */
     private void drawEnhanced(int texture, int frameWidth, int frameHeight,
                               int viewportX, int viewportY, int viewportWidth, int viewportHeight) {
