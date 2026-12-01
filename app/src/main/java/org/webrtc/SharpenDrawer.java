@@ -22,11 +22,12 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
      * AMD FidelityFX FSR 1 RCAS (robust contrast-adaptive sharpening), the sharpening half of FSR:
      * per-channel negative lobe limited so the result never leaves the local min/max (no halos),
      * plus FSR's noise term that backs off on isolated pixels (compression noise / blocks).
-     * `sharpness` 0..1 maps to FSR's 2..0 stops (1 = maximum sharpness).
+     * The lobe is computed on luma instead of per channel (FSR's per-channel version was too
+     * heavy for the Mali-G52 at 1080p60). Strength 0..1 maps to FSR's 2..0 stops (1 = maximum).
      */
     private static final String CAS_FRAGMENT =
         "uniform vec2 texelSize;\n"
-            + "uniform float sharpness;\n"
+            + "uniform float con;\n" // FSR RCAS sharpness: exp2(-stops), computed on the CPU
             + "float luma2(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n"
             + "void main() {\n"
             + "  vec3 b = sample(tc + vec2(0.0, -texelSize.y)).rgb;\n"
@@ -36,17 +37,15 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             + "  vec3 h = sample(tc + vec2(0.0, texelSize.y)).rgb;\n"
             + "  float bL = luma2(b); float dL = luma2(d); float eL = luma2(e);\n"
             + "  float fL = luma2(f); float hL = luma2(h);\n"
-            + "  float range = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);\n"
-            + "  float nz = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(range, 0.0001), 0.0, 1.0);\n"
+            + "  float mn = min(min(bL, dL), min(fL, hL));\n"
+            + "  float mx = max(max(bL, dL), max(fL, hL));\n"
+            // Noise detection: back off on isolated pixels (compression noise).
+            + "  float nz = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(max(mx, eL) - min(mn, eL), 0.0001), 0.0, 1.0);\n"
             + "  nz = -0.5 * nz + 1.0;\n"
-            + "  vec3 mn4 = min(min(b, d), min(f, h));\n"
-            + "  vec3 mx4 = max(max(b, d), max(f, h));\n"
-            + "  vec3 hitMin = mn4 / max(4.0 * mx4, vec3(0.0001));\n"
-            + "  vec3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-0.0001));\n"
-            + "  vec3 lobeRGB = max(-hitMin, hitMax);\n"
-            + "  float lobe = max(-0.1875, min(max(max(lobeRGB.r, lobeRGB.g), lobeRGB.b), 0.0))\n"
-            + "    * exp2(-(1.0 - sharpness) * 2.0);\n"
-            + "  lobe *= nz;\n"
+            // Lobe limited so the output stays inside the ring's min/max (luma2 spans 0..2).
+            + "  float hitMin = mn / max(4.0 * mx, 0.0001);\n"
+            + "  float hitMax = (2.0 - mx) / min(4.0 * mn - 8.0, -0.0001);\n"
+            + "  float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
             + "  vec3 c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
             + "  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
             + "}\n";
@@ -139,7 +138,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
         public void onNewShader(GlShader shader) {
             locations.put(shader, new int[] {
                 shader.getUniformLocation("texelSize"),
-                shader.getUniformLocation("sharpness"),
+                shader.getUniformLocation("con"),
             });
         }
 
@@ -149,7 +148,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             int[] loc = locations.get(shader);
             if (loc == null) return;
             GLES20.glUniform2f(loc[0], 1f / Math.max(1, frameWidth), 1f / Math.max(1, frameHeight));
-            GLES20.glUniform1f(loc[1], strength);
+            GLES20.glUniform1f(loc[1], (float) Math.pow(2.0, -(1.0 - strength) * 2.0));
         }
     }
 }
