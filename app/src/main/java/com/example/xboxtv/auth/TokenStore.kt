@@ -19,6 +19,8 @@ class TokenStore(context: Context) {
         val refreshToken: String,
         val xblScope: String?,
         val origin: String,
+        /** When this refresh-token lineage was issued by an interactive/silent sign-in. */
+        val obtainedAtMs: Long = System.currentTimeMillis(),
     )
 
     data class Gssv(
@@ -50,6 +52,7 @@ class TokenStore(context: Context) {
                 Msal(
                     o.getString("tokenUrl"), o.getString("clientId"), o.getString("refreshToken"),
                     o.optString("xblScope").ifEmpty { null }, o.optString("origin", "https://www.xbox.com"),
+                    o.optLong("obtainedAtMs", 0L),
                 )
             }.getOrNull()
         }
@@ -60,7 +63,7 @@ class TokenStore(context: Context) {
                     JSONObject()
                         .put("tokenUrl", v.tokenUrl).put("clientId", v.clientId)
                         .put("refreshToken", v.refreshToken).put("xblScope", v.xblScope ?: "")
-                        .put("origin", v.origin).toString()
+                        .put("origin", v.origin).put("obtainedAtMs", v.obtainedAtMs).toString()
                 )
             }.apply()
         }

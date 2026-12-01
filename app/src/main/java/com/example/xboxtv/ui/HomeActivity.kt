@@ -84,8 +84,16 @@ class HomeActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!XboxTvApp.instance.tokenStore.isLoggedIn()) {
+        val app = XboxTvApp.instance
+        if (!app.tokenStore.isLoggedIn()) {
             goToLogin()
+            return
+        }
+        if (app.auth.needsRenewal()) {
+            // Microsoft sign-in is about to expire (24h limit): renew it silently now rather than
+            // failing later, e.g. while starting a game.
+            startActivity(LoginActivity.renewIntent(this))
+            finish()
             return
         }
         setContent {
@@ -93,7 +101,7 @@ class HomeActivity : ComponentActivity() {
                 var stack by remember { mutableStateOf(listOf<Screen>(Screen.Home)) }
                 fun push(s: Screen) { stack = stack + s }
                 BackHandler(enabled = stack.size > 1) { stack = stack.dropLast(1) }
-                if (vm.needsLogin) LaunchedEffect(Unit) { goToLogin() }
+                if (vm.needsLogin) LaunchedEffect(Unit) { goToLogin(renew = vm.loginExpired) }
                 Box(Modifier.fillMaxSize().background(Bg)) {
                     Crossfade(targetState = stack.last(), label = "screen") { screen ->
                         when (screen) {
@@ -113,8 +121,8 @@ class HomeActivity : ComponentActivity() {
         startActivity(StreamActivity.intent(this, item.titleId, item.product.title))
     }
 
-    private fun goToLogin() {
-        startActivity(Intent(this, LoginActivity::class.java))
+    private fun goToLogin(renew: Boolean = false) {
+        startActivity(if (renew) LoginActivity.renewIntent(this) else Intent(this, LoginActivity::class.java))
         finish()
     }
 

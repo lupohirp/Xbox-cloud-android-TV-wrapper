@@ -13,8 +13,10 @@ import com.example.xboxtv.api.GssvApi
 import com.example.xboxtv.api.Http
 import com.example.xboxtv.api.Product
 import com.example.xboxtv.api.Profile
+import com.example.xboxtv.auth.LoginExpiredException
 import com.example.xboxtv.auth.NotLoggedInException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 data class GameItem(val product: Product, val titleId: String)
@@ -29,6 +31,9 @@ class HomeViewModel : ViewModel() {
     var error by mutableStateOf<String?>(null)
         private set
     var needsLogin by mutableStateOf(false)
+        private set
+    /** True when the sign-in exists but expired (silent renewal instead of a full login). */
+    var loginExpired by mutableStateOf(false)
         private set
     var rows by mutableStateOf<List<HomeRow>>(emptyList())
         private set
@@ -58,9 +63,11 @@ class HomeViewModel : ViewModel() {
         refreshing = hasCache
         error = null
         viewModelScope.launch {
-            try {
+            // coroutineScope: a failing child must surface here as an exception (caught below),
+            // not cancel viewModelScope's job and crash the app.
+            try { coroutineScope {
                 val gssv = GssvApi(Http.client, app.auth, app.settings)
-                val profileJob = async { app.xbl.profile() }
+                val profileJob = async { runCatching { app.xbl.profile() }.onFailure { if (it is NotLoggedInException) throw it }.getOrNull() }
                 val titlesJob = async { gssv.titles() }
                 val mruJob = async { gssv.recentTitles() }
                 val sigls = listOf(
@@ -68,7 +75,7 @@ class HomeViewModel : ViewModel() {
                     CatalogApi.SIGL_STREAM_YOUR_OWN,
                     CatalogApi.SIGL_RECENTLY_ADDED,
                     CatalogApi.SIGL_GAME_PASS,
-                ).map { id -> async { app.catalog.collection(id) } }
+                ).map { id -> async { runCatching { app.catalog.collection(id) }.getOrNull() } }
 
                 val titles = titlesJob.await()
                 val mru = mruJob.await()
@@ -109,11 +116,14 @@ class HomeViewModel : ViewModel() {
                     cache.save(out, playable, freshProfile)
                 }
                 profile = freshProfile
+            } } catch (e: LoginExpiredException) {
+                loginExpired = true
+                needsLogin = true
             } catch (e: NotLoggedInException) {
                 needsLogin = true
             } catch (e: Exception) {
                 Log.e("XboxTvHome", "load failed", e)
-                if (e.message?.contains("invalid_grant") == true) needsLogin = true
+                if (e.message?.contains("invalid_grant") == true) { loginExpired = true; needsLogin = true }
                 else if (!hasCache) error = "Errore di caricamento: ${e.message}"
             } finally {
                 loading = false

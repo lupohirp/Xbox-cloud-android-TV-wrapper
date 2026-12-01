@@ -9,6 +9,36 @@
   var bridge = window.XboxTvAuth;
   if (!bridge) return;
 
+  // Renewal mode (set by LoginActivity): refresh tokens issued to this SPA expire after 24h and
+  // rotating them does not extend that. Drop the cached refresh/access tokens before MSAL.js
+  // starts, so it falls back to a silent sign-in (hidden iframe + login.live.com session cookie)
+  // and issues a brand new 24h refresh token. Done once per page session, top window only.
+  function dropCachedTokens() {
+    try {
+      if (!window.__xboxTvRenew || window.top !== window) return;
+      if (sessionStorage.getItem('__xboxTvRenewDone')) return;
+      sessionStorage.setItem('__xboxTvRenewDone', '1');
+      var ls = window.localStorage, dropped = 0;
+      for (var i = ls.length - 1; i >= 0; i--) {
+        var key = ls.key(i);
+        if (!key || key.indexOf('msal.token.keys.') !== 0) continue;
+        var idx = JSON.parse(ls.getItem(key) || '{}');
+        ['refreshToken', 'accessToken'].forEach(function (kind) {
+          (idx[kind] || []).forEach(function (k) { ls.removeItem(k); dropped++; });
+          idx[kind] = [];
+        });
+        ls.setItem(key, JSON.stringify(idx));
+      }
+      // Older MSAL versions without the key index: entries are keyed by their credential type.
+      for (var j = ls.length - 1; j >= 0; j--) {
+        var k2 = ls.key(j);
+        if (k2 && /-(refreshtoken|accesstoken)-/i.test(k2)) { ls.removeItem(k2); dropped++; }
+      }
+      console.log('[xboxtv] renew: dropped ' + dropped + ' cached MSAL tokens');
+    } catch (e) {}
+  }
+  dropCachedTokens();
+
   // MSAL.js keeps its cache in localStorage (msal.token.keys.<clientId> -> entries).
   // Report the refresh token as soon as it exists (after sign-in or from a previous session).
   var lastReported = '';

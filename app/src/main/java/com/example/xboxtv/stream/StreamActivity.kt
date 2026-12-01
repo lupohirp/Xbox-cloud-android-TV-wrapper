@@ -224,6 +224,12 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
                 }
             }
             startStats()
+        } catch (e: com.example.xboxtv.auth.LoginExpiredException) {
+            Log.w(TAG, "login expired, renewing")
+            status.text = "Accesso a Xbox scaduto, lo rinnovo…\nPoi riavvia il gioco."
+            delay(1500)
+            startActivity(com.example.xboxtv.auth.LoginActivity.renewIntent(this))
+            finish()
         } catch (e: Exception) {
             Log.e(TAG, "stream start failed", e)
             status.text = "Impossibile avviare lo stream:\n${e.message}\n\nPremi Indietro per tornare."

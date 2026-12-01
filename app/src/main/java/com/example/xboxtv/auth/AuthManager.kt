@@ -2,6 +2,7 @@ package com.example.xboxtv.auth
 
 import android.util.Log
 import com.example.xboxtv.api.Http
+import com.example.xboxtv.api.HttpException
 import com.example.xboxtv.api.optStringOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -11,7 +12,10 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.time.Instant
 
-class NotLoggedInException : Exception("Login richiesto")
+open class NotLoggedInException(msg: String = "Login richiesto") : Exception(msg)
+
+/** The MSAL refresh token was rejected (SPA refresh tokens live 24h): the WebView must renew it. */
+class LoginExpiredException : NotLoggedInException("Accesso Microsoft scaduto")
 
 /**
  * Token chain (same as the xbox.com web app):
@@ -29,6 +33,15 @@ class AuthManager(private val store: TokenStore, private val client: OkHttpClien
     private val msalMutex = Mutex()
 
     fun isLoggedIn() = store.isLoggedIn()
+
+    /**
+     * Refresh tokens issued to play.xbox.com (a SPA) expire 24h after sign-in and rotation does not
+     * extend them, so they are renewed silently through the WebView before that happens.
+     */
+    fun needsRenewal(): Boolean {
+        val m = store.msal ?: return false
+        return System.currentTimeMillis() - m.obtainedAtMs > RENEW_AFTER_MS
+    }
 
     suspend fun gssv(forceRefresh: Boolean = false): TokenStore.Gssv = mutex.withLock {
         val cached = store.gssv
@@ -92,6 +105,7 @@ class AuthManager(private val store: TokenStore, private val client: OkHttpClien
             )
         } catch (e: Exception) {
             Log.w(TAG, "msal refresh failed for scope=$scope: ${e.message}")
+            if (e is HttpException && e.body.contains("invalid_grant")) throw LoginExpiredException()
             throw e
         }
         val json = Http.parseObject(text)
@@ -151,6 +165,8 @@ class AuthManager(private val store: TokenStore, private val client: OkHttpClien
         private const val TAG = "XboxTvAuth"
         const val TRANSFER_SCOPE =
             "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN"
+        /** Renew well before the 24h SPA refresh-token limit. */
+        const val RENEW_AFTER_MS = 20L * 3600_000
         const val DEFAULT_XBL_SCOPE = "xboxlive.signin openid profile offline_access"
 
         fun parseXsts(o: JSONObject): TokenStore.Xsts {
