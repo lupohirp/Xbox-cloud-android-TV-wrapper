@@ -185,12 +185,12 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     }
 
     /**
-     * Sharpening off: the surface takes the stream size and the display hardware scales it (cheapest).
-     * Sharpening on: the surface stays at the screen size (1920x1080 on Google TV), so the CAS shader
-     * upscales and sharpens in one pass ("FSR-like" for 720p streams; pure sharpening at 1080p).
+     * The surface always takes the stream size and the display hardware scales it to the screen
+     * (free). RCAS therefore runs at the stream resolution: an edge-directed upscale to 1080p in
+     * the shader cost ~28 ms/frame on the Mali-G52 (30 fps), sharpening at 720p is cheap.
      */
     private fun applyScalerMode() {
-        renderer.setEnableHardwareScaler(settings.sharpness == 0)
+        renderer.setEnableHardwareScaler(true)
     }
 
     private fun applyScaling() {
