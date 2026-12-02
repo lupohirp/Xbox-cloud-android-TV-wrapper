@@ -11,7 +11,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
-import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
@@ -90,7 +89,7 @@ class XcloudPeer(
             .createAudioDeviceModule()
         factory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
+            .setVideoDecoderFactory(H264ProfilesDecoderFactory(eglBase.eglBaseContext))
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, false, false))
             .createPeerConnectionFactory()
         adm.release()
@@ -167,6 +166,8 @@ class XcloudPeer(
 
     suspend fun setRemoteAnswer(sdp: String) {
         setDescription(SessionDescription(SessionDescription.Type.ANSWER, sdp), remote = true)
+        sdp.split("\r\n").filter { it.startsWith("m=video") || (it.startsWith("a=fmtp") && "profile-level-id" in it) }
+            .take(3).forEach { log("answer $it") }
     }
 
     private suspend fun setDescription(desc: SessionDescription, remote: Boolean) {
@@ -208,12 +209,13 @@ class XcloudPeer(
     /** Prefer the configured H.264 profile and optionally cap the bitrate (port of XStreaming setCodec). */
     private fun mungeSdp(sdp: String): String {
         var lines = sdp.split("\r\n").toMutableList()
-        val prefix = settings.codecProfile.prefix
-        if (prefix != null) {
+        val prefixes = settings.codecProfile.prefixes
+        if (prefixes.isNotEmpty()) {
             val re = Regex("^a=fmtp:(\\d+).*profile-level-id=([0-9a-fA-F]{6})")
-            val preferred = lines.mapNotNull { re.find(it) }
-                .filter { it.groupValues[2].lowercase().startsWith(prefix) }
-                .map { it.groupValues[1] }
+            val found = lines.mapNotNull { re.find(it) }
+            val preferred = prefixes.flatMap { p ->
+                found.filter { it.groupValues[2].lowercase().startsWith(p) }.map { it.groupValues[1] }
+            }
             if (preferred.isNotEmpty()) {
                 val i = lines.indexOfFirst { it.startsWith("m=video") }
                 if (i >= 0) {

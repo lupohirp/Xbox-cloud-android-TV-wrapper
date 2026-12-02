@@ -12,10 +12,11 @@ class AppSettings(context: Context) {
         R1080HQ("1080p alta qualità"),
     }
 
-    enum class CodecProfile(val label: String, val prefix: String?) {
-        HIGH("H.264 High (meno blocchi)", "4d"),
-        DEFAULT("Automatico", null),
-        BASELINE("H.264 Baseline (più leggero)", "42e"),
+    /** [prefixes]: H.264 profile-level-id prefixes to prefer, best first (64 High, 4d Main, 42e Baseline). */
+    enum class CodecProfile(val label: String, val prefixes: List<String>) {
+        HIGH("H.264 High (meno blocchi)", listOf("64", "4d")),
+        DEFAULT("Automatico", emptyList()),
+        BASELINE("H.264 Baseline (più leggero)", listOf("42e")),
     }
 
     var resolution: Resolution
