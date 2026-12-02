@@ -105,20 +105,6 @@ object SettingsCatalog {
         write = { s, i -> s.sharpness = i },
     )
 
-    val deband = Setting(
-        Section.PICTURE, "Riduzione banding",
-        "Ammorbidisce le sfumature a gradini e i blocchi nelle zone piatte e scure (cieli, ombre, " +
-            "nebbia), dove la compressione si vede di più. Non tocca bordi e dettagli.",
-        Applies.LIVE,
-        listOf(
-            Choice("Off", "Nessun filtro."),
-            Choice("Leggera", "Toglie le scalette più evidenti senza perdere texture.", recommended = true),
-            Choice("Forte", "Sfumature più lisce, ma può appiattire le texture molto fini."),
-        ),
-        read = { it.deband },
-        write = { s, i -> s.deband = i },
-    )
-
     private fun percent(
         title: String, summary: String, values: List<Int>, read: (AppSettings) -> Int, write: (AppSettings, Int) -> Unit,
         below: String, above: String,
@@ -189,5 +175,5 @@ object SettingsCatalog {
         write = { s, i -> s.showStats = i == 1 },
     )
 
-    val all = listOf(resolution, codec, bitrate, sharpness, deband, brightness, contrast, saturation, fillScreen, vibration, stats)
+    val all = listOf(resolution, codec, bitrate, sharpness, brightness, contrast, saturation, fillScreen, vibration, stats)
 }

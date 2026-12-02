@@ -6,7 +6,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Video drawer with FSR 1 RCAS sharpening, debanding and brightness/contrast/saturation.
+ * Video drawer with FSR 1 RCAS sharpening and brightness/contrast/saturation.
  *
  * Two passes, because sampling the decoder's external OES (YUV) texture is expensive on Mali
  * GPUs: pass 1 copies the OES frame once into an RGBA framebuffer texture; pass 2 runs the
@@ -28,12 +28,8 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
     private static final String CAS_FRAGMENT =
         "uniform vec2 texelSize;\n"
             + "uniform float con;\n"     // FSR RCAS sharpness exp2(-stops) from the CPU; 0 = off
-            + "uniform float dbThr;\n"   // deband threshold (0 = off)
-            + "uniform float dbRange;\n" // deband sample distance in texels
             + "uniform vec3 adj;\n"      // brightness, contrast, saturation (1 = neutral)
             + "float luma2(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n"
-            // Interleaved gradient noise: cheap per-pixel random in [0,1).
-            + "highp float ign(highp vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }\n"
             + "void main() {\n"
             + "  vec3 e = sample(tc).rgb;\n"
             + "  vec3 c = e;\n"
@@ -54,19 +50,6 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             + "    float hitMax = (2.0 - mx) / min(4.0 * mn - 8.0, -0.0001);\n"
             + "    float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
             + "    c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
-            + "  }\n"
-            // Deband: 4 diagonal taps at a fixed distance (same offsets for every pixel, so the texture
-            // cache stays effective: random per-pixel offsets cost ~16 ms/frame on the Mali-G52). The
-            // half-texel offset makes each bilinear tap average 4 pixels. In flat areas (all taps within
-            // the threshold) the pixel becomes their average plus a little dither.
-            + "  if (dbThr > 0.0) {\n"
-            + "    vec2 o = (dbRange + 0.5) * texelSize;\n"
-            + "    vec3 s1 = sample(tc + o).rgb;\n"
-            + "    vec3 s2 = sample(tc - o).rgb;\n"
-            + "    vec3 s3 = sample(tc + vec2(o.x, -o.y)).rgb;\n"
-            + "    vec3 s4 = sample(tc + vec2(-o.x, o.y)).rgb;\n"
-            + "    vec3 dv = max(max(abs(s1 - e), abs(s2 - e)), max(abs(s3 - e), abs(s4 - e)));\n"
-            + "    if (max(dv.r, max(dv.g, dv.b)) < dbThr) c = 0.25 * (s1 + s2 + s3 + s4) + (ign(gl_FragCoord.xy) - 0.5) / 255.0;\n"
             + "  }\n"
             // Picture adjustments (CSS-like): brightness multiplies, contrast around mid-grey,
             // saturation around Rec.709 luma.
@@ -96,11 +79,6 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
         return callbacks.strength;
     }
 
-    /** Deband: 0 = off, 1 = light, 2 = strong. */
-    public void setDeband(int level) {
-        callbacks.deband = Math.max(0, Math.min(2, level));
-    }
-
     /** Brightness, contrast and saturation multipliers (1 = unchanged). */
     public void setAdjustments(float brightness, float contrast, float saturation) {
         callbacks.brightness = brightness;
@@ -109,7 +87,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
     }
 
     private boolean active() {
-        return callbacks.strength > 0f || callbacks.deband > 0
+        return callbacks.strength > 0f
             || callbacks.brightness != 1f || callbacks.contrast != 1f || callbacks.saturation != 1f;
     }
 
@@ -174,7 +152,6 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
 
     private static final class CasCallbacks implements GlGenericDrawer.ShaderCallbacks {
         volatile float strength = 0f;
-        volatile int deband = 0;
         volatile float brightness = 1f;
         volatile float contrast = 1f;
         volatile float saturation = 1f;
@@ -185,8 +162,6 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             locations.put(shader, new int[] {
                 shader.getUniformLocation("texelSize"),
                 shader.getUniformLocation("con"),
-                shader.getUniformLocation("dbThr"),
-                shader.getUniformLocation("dbRange"),
                 shader.getUniformLocation("adj"),
             });
         }
@@ -199,10 +174,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             GLES20.glUniform2f(loc[0], 1f / Math.max(1, frameWidth), 1f / Math.max(1, frameHeight));
             float s = strength;
             GLES20.glUniform1f(loc[1], s > 0f ? (float) Math.pow(2.0, -(1.0 - s) * 2.0) : 0f);
-            int db = deband;
-            GLES20.glUniform1f(loc[2], db == 0 ? 0f : (db == 1 ? 3f : 6f) / 255f);
-            GLES20.glUniform1f(loc[3], db == 2 ? 6f : 3f);
-            GLES20.glUniform3f(loc[4], brightness, contrast, saturation);
+            GLES20.glUniform3f(loc[2], brightness, contrast, saturation);
         }
     }
 }
