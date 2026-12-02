@@ -38,6 +38,11 @@ class AppSettings(context: Context) {
         get() = prefs.getInt("sharpness", 0).coerceIn(0, 10)
         set(v) = prefs.edit().putInt("sharpness", v.coerceIn(0, 10)).apply()
 
+    /** true = crop to fill the screen, false = fit the whole frame. */
+    var fillScreen: Boolean
+        get() = prefs.getBoolean("fillScreen", false)
+        set(v) = prefs.edit().putBoolean("fillScreen", v).apply()
+
     var vibration: Boolean
         get() = prefs.getBoolean("vibration", true)
         set(v) = prefs.edit().putBoolean("vibration", v).apply()

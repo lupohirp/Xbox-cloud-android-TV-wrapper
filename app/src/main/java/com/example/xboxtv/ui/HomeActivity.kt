@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,6 +37,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -46,11 +48,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -67,6 +75,7 @@ import com.example.xboxtv.XboxTvApp
 import com.example.xboxtv.api.Product
 import com.example.xboxtv.auth.LoginActivity
 import com.example.xboxtv.settings.AppSettings
+import com.example.xboxtv.settings.SettingsCatalog
 import com.example.xboxtv.stream.StreamActivity
 
 private val XboxGreen = Color(0xFF107C10)
@@ -376,65 +385,97 @@ private fun SearchScreen(vm: HomeViewModel, onOpen: (GameItem) -> Unit) {
 @Composable
 private fun SettingsScreen(onLogout: () -> Unit) {
     val s = XboxTvApp.instance.settings
-    var res by remember { mutableStateOf(s.resolution) }
-    var codec by remember { mutableStateOf(s.codecProfile) }
-    var bitrate by remember { mutableStateOf(s.maxBitrateKbps) }
-    var stats by remember { mutableStateOf(s.showStats) }
-    var vib by remember { mutableStateOf(s.vibration) }
-    var sharp by remember { mutableStateOf(s.sharpness) }
+    // Bumped on every change so the rows re-read their values from AppSettings.
+    var tick by remember { mutableIntStateOf(0) }
     val first = remember { FocusRequester() }
-    @Composable
-    fun row(label: String, value: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
-        Surface(
-            onClick = onClick,
-            modifier = modifier.fillMaxWidth().height(64.dp),
-            shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
-            colors = ClickableSurfaceDefaults.colors(containerColor = Color(0xFF1B1D21), focusedContainerColor = Color(0xFF2A2E35)),
-            border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, XboxGreen), shape = RoundedCornerShape(8.dp))),
-        ) {
-            Row(Modifier.fillMaxSize().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(label, color = Color.White, fontSize = 17.sp, modifier = Modifier.weight(1f))
-                Text(value, color = Color(0xFF5DC21E), fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-    }
+
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 120.dp), contentPadding = PaddingValues(vertical = 40.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { Text("Impostazioni", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 12.dp)) }
         item {
-            row("Risoluzione stream", res.label, Modifier.focusRequester(first)) {
-                res = AppSettings.Resolution.entries[(res.ordinal + 1) % AppSettings.Resolution.entries.size]
-                s.resolution = res
+            Column(Modifier.padding(bottom = 8.dp)) {
+                Text("Impostazioni", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                Text("↑↓ scegli · ←→ cambia valore · ★ consigliato", color = Color(0xFF9AA4B2), fontSize = 14.sp)
+            }
+        }
+        SettingsCatalog.Section.entries.forEach { section ->
+            val settings = SettingsCatalog.all.filter { it.section == section }
+            if (settings.isEmpty()) return@forEach
+            item { SectionHeader(section.title) }
+            settings.forEach { setting ->
+                item {
+                    val isFirst = setting === SettingsCatalog.all.first()
+                    SettingRow(setting, s, tick, if (isFirst) Modifier.focusRequester(first) else Modifier) { tick++ }
+                }
+            }
+        }
+        item { SectionHeader("Account") }
+        item {
+            SettingSurface(onClick = onLogout) {
+                Column(Modifier.weight(1f)) {
+                    Text("Esci dall'account Microsoft", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("Al prossimo avvio dovrai accedere di nuovo.", color = Color(0xFF9AA4B2), fontSize = 14.sp)
+                }
             }
         }
         item {
-            row("Profilo codec video", codec.label) {
-                codec = AppSettings.CodecProfile.entries[(codec.ordinal + 1) % AppSettings.CodecProfile.entries.size]
-                s.codecProfile = codec
-            }
-        }
-        item {
-            val opts = listOf(0, 8000, 12000, 15000, 20000)
-            row("Bitrate massimo", if (bitrate == 0) "Automatico" else "${bitrate / 1000} Mbps") {
-                bitrate = opts[(opts.indexOf(bitrate).coerceAtLeast(0) + 1) % opts.size]
-                s.maxBitrateKbps = bitrate
-            }
-        }
-        item {
-            row("Nitidezza video", if (sharp == 0) "OFF" else "$sharp/10") {
-                sharp = if (sharp >= 10) 0 else (sharp / 2 + 1) * 2
-                s.sharpness = sharp
-            }
-        }
-        item { row("Statistiche durante il gioco", if (stats) "ON" else "OFF") { stats = !stats; s.showStats = stats } }
-        item { row("Vibrazione controller", if (vib) "ON" else "OFF") { vib = !vib; s.vibration = vib } }
-        item { Spacer(Modifier.height(16.dp)) }
-        item { row("Esci dall'account Microsoft", "", onClick = onLogout) }
-        item {
-            Text("Durante il gioco: tasto Stadia = Guida Xbox; doppio tocco Stadia, Cattura/Assistente o Indietro sul telecomando = impostazioni streaming.",
+            Text("Durante il gioco: tasto Stadia = Guida Xbox; doppio tocco Stadia, Cattura/Assistente o Indietro sul telecomando = queste impostazioni.",
                 color = Color(0xFF9AA4B2), fontSize = 13.sp, modifier = Modifier.padding(top = 16.dp))
         }
     }
     LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(title.uppercase(), color = Color(0xFF5DC21E), fontSize = 14.sp, fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(top = 18.dp, bottom = 2.dp))
+}
+
+@Composable
+private fun SettingSurface(modifier: Modifier = Modifier, onClick: () -> Unit, content: @Composable RowScope.() -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
+        colors = ClickableSurfaceDefaults.colors(containerColor = Color(0xFF1B1D21), focusedContainerColor = Color(0xFF2A2E35)),
+        border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, XboxGreen), shape = RoundedCornerShape(8.dp))),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+    }
+}
+
+/** Better-xCloud-style row: title, what it does, note for the current value, ‹ value › on the right. */
+@Composable
+private fun SettingRow(
+    setting: SettingsCatalog.Setting, s: AppSettings, tick: Int, modifier: Modifier, onChanged: () -> Unit,
+) {
+    // tick is a parameter: when it changes the row recomposes and re-reads the values.
+    val choice = setting.current(s)
+    val index = setting.index(s)
+    SettingSurface(
+        modifier = modifier.onPreviewKeyEvent { e ->
+            if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            val delta = when (e.key) {
+                Key.DirectionLeft -> -1
+                Key.DirectionRight -> 1
+                else -> return@onPreviewKeyEvent false
+            }
+            if (setting.step(s, delta)) onChanged()
+            true
+        },
+        onClick = { if (setting.step(s, 1, wrap = true)) onChanged() },
+    ) {
+        Column(Modifier.weight(1f).padding(end = 24.dp)) {
+            Text(setting.title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(setting.summary, color = Color(0xFF9AA4B2), fontSize = 14.sp, modifier = Modifier.padding(top = 2.dp))
+            Text("→ ${choice.note}", color = Color(0xFFD7E3CF), fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+            Text(setting.applies.label, color = Color(0xFF6E7681), fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+        val dim = Color(0xFF4A5059)
+        Text("‹", color = if (index > 0) Color.White else dim, fontSize = 24.sp)
+        Text(setting.valueLabel(s), color = Color(0xFF5DC21E), fontSize = 18.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.width(150.dp).padding(horizontal = 8.dp), textAlign = TextAlign.Center)
+        Text("›", color = if (index < setting.choices.size - 1) Color.White else dim, fontSize = 24.sp)
+    }
 }

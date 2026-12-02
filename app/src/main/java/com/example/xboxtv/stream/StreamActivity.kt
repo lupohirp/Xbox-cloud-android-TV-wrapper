@@ -25,6 +25,7 @@ import com.example.xboxtv.api.GssvApi
 import com.example.xboxtv.api.Http
 import com.example.xboxtv.api.QueueInfo
 import com.example.xboxtv.settings.AppSettings
+import com.example.xboxtv.settings.SettingsCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,7 +59,6 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     private var statsJob: Job? = null
     private var firstFrame = false
     private var lastPadDeviceId = -1
-    private var fillScreen = false
     private var statsLogCount = 0
     /** Settings that only apply after reconnecting the WebRTC peer. */
     private var pendingReconnect = false
@@ -195,7 +195,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
 
     private fun applyScaling() {
         renderer.setScalingType(
-            if (fillScreen) RendererCommon.ScalingType.SCALE_ASPECT_FILL else RendererCommon.ScalingType.SCALE_ASPECT_FIT
+            if (settings.fillScreen) RendererCommon.ScalingType.SCALE_ASPECT_FILL else RendererCommon.ScalingType.SCALE_ASPECT_FIT
         )
     }
 
@@ -336,48 +336,51 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
 
     // ------------------------------------------------------------------ pause / settings menu
 
-    private fun onOff(b: Boolean) = if (b) "ON" else "OFF"
+    private fun settingLabel(st: SettingsCatalog.Setting) =
+        "${st.title}:  ‹ ${st.valueLabel(settings)} ›" + if (st.applies == SettingsCatalog.Applies.NEXT_STREAM) "  *" else ""
+
+    private fun settingDetail(st: SettingsCatalog.Setting) =
+        "${st.summary}\n→ ${st.current(settings).note}" +
+            if (st.applies == SettingsCatalog.Applies.NEXT_STREAM) "\n* Si applica con \"Riconnetti stream\"." else ""
+
+    private fun reconnectLabel() = if (pendingReconnect) "⟳  Applica le modifiche * (riconnetti)" else "⟳  Riconnetti stream"
+
+    /** Settings that take effect immediately while streaming. */
+    private fun applyLiveSettings() {
+        sharpen.strength = settings.sharpness / 10f
+        applyScalerMode()
+        applyScaling()
+    }
+
+    private class MenuRow(val label: String, val detail: String?, val setting: SettingsCatalog.Setting? = null, val action: (Int) -> Unit = {})
 
     private fun showPauseMenu(index: Int = 0) {
         if (isFinishing) return
         gamepad.reset()
         peer?.updateGamepad(GamepadFrame())
-        val bitrate = if (settings.maxBitrateKbps == 0) "Auto" else "${settings.maxBitrateKbps / 1000} Mbps"
-        val star = " *"
-        // Each entry: label + action. Actions that change a value re-open the menu on the same row.
-        val entries = ArrayList<Pair<String, (Int) -> Unit>>()
-        entries += "▶  Continua a giocare" to { _ -> }
-        entries += "Ⓧ  Guida Xbox (menu di sistema)" to { _ -> pressXboxGuide() }
-        entries += "Nitidezza: ${if (settings.sharpness == 0) "OFF" else "${settings.sharpness}/10"}" to { i ->
-            settings.sharpness = if (settings.sharpness >= 10) 0 else (settings.sharpness / 2 + 1) * 2
-            sharpen.strength = settings.sharpness / 10f
-            applyScalerMode()
-            showPauseMenu(i)
-        }
-        entries += "Statistiche: ${onOff(settings.showStats)}" to { i -> settings.showStats = !settings.showStats; showPauseMenu(i) }
-        entries += "Vibrazione: ${onOff(settings.vibration)}" to { i -> settings.vibration = !settings.vibration; showPauseMenu(i) }
-        entries += "Video: ${if (fillScreen) "riempi schermo" else "adatta allo schermo"}" to { i ->
-            fillScreen = !fillScreen; applyScaling(); showPauseMenu(i)
-        }
-        entries += "Risoluzione: ${settings.resolution.label}$star" to { i ->
-            settings.resolution = AppSettings.Resolution.entries[(settings.resolution.ordinal + 1) % AppSettings.Resolution.entries.size]
-            pendingReconnect = true; showPauseMenu(i)
-        }
-        entries += "Codec: ${settings.codecProfile.label}$star" to { i ->
-            settings.codecProfile = AppSettings.CodecProfile.entries[(settings.codecProfile.ordinal + 1) % AppSettings.CodecProfile.entries.size]
-            pendingReconnect = true; showPauseMenu(i)
-        }
-        entries += "Bitrate massimo: $bitrate$star" to { i ->
-            val opts = listOf(0, 8000, 12000, 15000, 20000, 30000)
-            settings.maxBitrateKbps = opts[(opts.indexOf(settings.maxBitrateKbps).coerceAtLeast(0) + 1) % opts.size]
-            pendingReconnect = true; showPauseMenu(i)
-        }
-        entries += (if (pendingReconnect) "⟳  Applica * (riconnetti stream)" else "⟳  Riconnetti stream") to { _ -> reconnect() }
-        entries += "✕  Esci dallo stream" to { i -> confirmExit(i) }
+        val rows = ArrayList<MenuRow>()
+        rows += MenuRow("▶  Continua a giocare", "Chiude il menu e torna al gioco.")
+        rows += MenuRow("Ⓧ  Guida Xbox (menu di sistema)", "Apre il menu Xbox del gioco: profilo, obiettivi, esci dal gioco salvando.") { pressXboxGuide() }
+        SettingsCatalog.all.forEach { st -> rows += MenuRow(settingLabel(st), settingDetail(st), st) }
+        val reconnectIndex = rows.size
+        rows += MenuRow(reconnectLabel(), "Riavvia la connessione video senza chiudere il gioco: applica risoluzione, codec e bitrate (*).") { reconnect() }
+        rows += MenuRow("✕  Esci dallo stream", "Torna alla home. Il gioco resta attivo qualche minuto sul server.") { i -> confirmExit(i) }
 
-        val message = "Doppio tocco Stadia, tasto Cattura/Assistente o Indietro: apri/chiudi · * si applica con \"Riconnetti stream\""
-        menu.show("Menu", message, entries.map { it.first }, cancelIndex = 0, initialIndex = index) { which ->
-            entries.getOrNull(which)?.second?.invoke(which)
+        val message = "Doppio tocco Stadia, tasto Cattura/Assistente o Indietro: apri/chiudi"
+        menu.show(
+            "Menu", message, rows.map { it.label }, cancelIndex = 0, initialIndex = index,
+            details = rows.map { it.detail },
+            onAdjust = adjust@{ i, delta, wrap ->
+                val st = rows.getOrNull(i)?.setting ?: return@adjust false
+                if (st.step(settings, delta, wrap)) {
+                    if (st.applies == SettingsCatalog.Applies.LIVE) applyLiveSettings() else pendingReconnect = true
+                    menu.update(i, settingLabel(st), settingDetail(st))
+                    menu.update(reconnectIndex, reconnectLabel(), rows[reconnectIndex].detail)
+                }
+                true
+            },
+        ) { which ->
+            rows.getOrNull(which)?.action?.invoke(which)
         }
     }
 
@@ -405,6 +408,8 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_DPAD_UP -> menu.move(-1)
                     KeyEvent.KEYCODE_DPAD_DOWN -> menu.move(1)
+                    KeyEvent.KEYCODE_DPAD_LEFT -> menu.adjust(-1)
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> menu.adjust(1)
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> menu.confirm()
                     KeyEvent.KEYCODE_BACK -> menu.cancel()
                 }
