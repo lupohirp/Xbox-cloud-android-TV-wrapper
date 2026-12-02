@@ -37,7 +37,8 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             + "void main() {\n"
             + "  vec3 e = sample(tc).rgb;\n"
             + "  vec3 c = e;\n"
-            + "  if (con > 0.0) {\n"
+            + "  if (con > 0.0 || dbThr > 0.0) {\n"
+            // The 4 direct neighbours: RCAS ring, and also the cheap flatness test for deband.
             + "    vec3 b = sample(tc + vec2(0.0, -texelSize.y)).rgb;\n"
             + "    vec3 d = sample(tc + vec2(-texelSize.x, 0.0)).rgb;\n"
             + "    vec3 f = sample(tc + vec2(texelSize.x, 0.0)).rgb;\n"
@@ -46,27 +47,29 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             + "    float fL = luma2(f); float hL = luma2(h);\n"
             + "    float mn = min(min(bL, dL), min(fL, hL));\n"
             + "    float mx = max(max(bL, dL), max(fL, hL));\n"
+            + "    if (con > 0.0) {\n"
             // Noise detection: back off on isolated pixels (compression noise).
-            + "    float nz = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(max(mx, eL) - min(mn, eL), 0.0001), 0.0, 1.0);\n"
-            + "    nz = -0.5 * nz + 1.0;\n"
+            + "      float nz = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(max(mx, eL) - min(mn, eL), 0.0001), 0.0, 1.0);\n"
+            + "      nz = -0.5 * nz + 1.0;\n"
             // Lobe limited so the output stays inside the ring's min/max (luma2 spans 0..2).
-            + "    float hitMin = mn / max(4.0 * mx, 0.0001);\n"
-            + "    float hitMax = (2.0 - mx) / min(4.0 * mn - 8.0, -0.0001);\n"
-            + "    float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
-            + "    c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
-            + "  }\n"
-            // Deband: 4 diagonal taps at a fixed distance (same offsets for every pixel, so the texture
-            // cache stays effective: random per-pixel offsets cost ~16 ms/frame on the Mali-G52). The
-            // half-texel offset makes each bilinear tap average 4 pixels. In flat areas (all taps within
-            // the threshold) the pixel becomes their average plus a little dither.
-            + "  if (dbThr > 0.0) {\n"
-            + "    vec2 o = (dbRange + 0.5) * texelSize;\n"
-            + "    vec3 s1 = sample(tc + o).rgb;\n"
-            + "    vec3 s2 = sample(tc - o).rgb;\n"
-            + "    vec3 s3 = sample(tc + vec2(o.x, -o.y)).rgb;\n"
-            + "    vec3 s4 = sample(tc + vec2(-o.x, o.y)).rgb;\n"
-            + "    vec3 dv = max(max(abs(s1 - e), abs(s2 - e)), max(abs(s3 - e), abs(s4 - e)));\n"
-            + "    if (max(dv.r, max(dv.g, dv.b)) < dbThr) c = 0.25 * (s1 + s2 + s3 + s4) + (ign(gl_FragCoord.xy) - 0.5) / 255.0;\n"
+            + "      float hitMin = mn / max(4.0 * mx, 0.0001);\n"
+            + "      float hitMax = (2.0 - mx) / min(4.0 * mn - 8.0, -0.0001);\n"
+            + "      float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
+            + "      c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
+            + "    }\n"
+            // Deband, only where the 1-pixel ring is already flat (skies, shadows, fog): 2 more taps
+            // on a diagonal at a fixed distance, the diagonal alternating in a checkerboard so that
+            // neighbouring pixels average both directions. Each tap is half a texel off, so bilinear
+            // filtering averages 4 pixels for free. Detailed areas cost nothing extra.
+            + "    if (dbThr > 0.0 && max(mx, eL) - min(mn, eL) < 2.0 * dbThr) {\n"
+            + "      vec2 o = (dbRange + 0.5) * texelSize;\n"
+            + "      if (fract(0.5 * (floor(gl_FragCoord.x) + floor(gl_FragCoord.y))) > 0.25) o.y = -o.y;\n"
+            + "      vec3 s1 = sample(tc + o).rgb;\n"
+            + "      vec3 s2 = sample(tc - o).rgb;\n"
+            + "      vec3 dv = max(abs(s1 - e), abs(s2 - e));\n"
+            + "      if (max(dv.r, max(dv.g, dv.b)) < dbThr)\n"
+            + "        c = 0.3 * (s1 + s2) + 0.1 * (b + d + f + h) + (ign(gl_FragCoord.xy) - 0.5) / 255.0;\n"
+            + "    }\n"
             + "  }\n"
             // Picture adjustments (CSS-like): brightness multiplies, contrast around mid-grey,
             // saturation around Rec.709 luma.
