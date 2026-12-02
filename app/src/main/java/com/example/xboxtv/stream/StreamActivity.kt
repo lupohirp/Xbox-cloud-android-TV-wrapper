@@ -162,7 +162,7 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
         setContentView(root)
         menu = OverlayMenu(this, root)
 
-        sharpen.strength = settings.sharpness / 10f
+        applyPicture()
         renderer.init(eglBase.eglBaseContext, object : RendererCommon.RendererEvents {
             override fun onFirstFrameRendered() {
                 runOnUiThread {
@@ -346,8 +346,14 @@ class StreamActivity : AppCompatActivity(), XcloudPeer.Listener {
     private fun reconnectLabel() = if (pendingReconnect) "⟳  Applica le modifiche * (riconnetti)" else "⟳  Riconnetti stream"
 
     /** Settings that take effect immediately while streaming. */
-    private fun applyLiveSettings() {
+    private fun applyPicture() {
         sharpen.strength = settings.sharpness / 10f
+        sharpen.setDeband(settings.deband)
+        sharpen.setAdjustments(settings.brightness / 100f, settings.contrast / 100f, settings.saturation / 100f)
+    }
+
+    private fun applyLiveSettings() {
+        applyPicture()
         applyScalerMode()
         applyScaling()
     }

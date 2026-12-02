@@ -105,6 +105,54 @@ object SettingsCatalog {
         write = { s, i -> s.sharpness = i },
     )
 
+    val deband = Setting(
+        Section.PICTURE, "Riduzione banding",
+        "Ammorbidisce le sfumature a gradini e i blocchi nelle zone piatte e scure (cieli, ombre, " +
+            "nebbia), dove la compressione si vede di più. Non tocca bordi e dettagli.",
+        Applies.LIVE,
+        listOf(
+            Choice("Off", "Nessun filtro."),
+            Choice("Leggera", "Toglie le scalette più evidenti senza perdere texture.", recommended = true),
+            Choice("Forte", "Sfumature più lisce, ma può appiattire le texture molto fini."),
+        ),
+        read = { it.deband },
+        write = { s, i -> s.deband = i },
+    )
+
+    private fun percent(
+        title: String, summary: String, values: List<Int>, read: (AppSettings) -> Int, write: (AppSettings, Int) -> Unit,
+        below: String, above: String,
+    ) = Setting(
+        Section.PICTURE, title, summary, Applies.LIVE,
+        values.map { v ->
+            when {
+                v == 100 -> Choice("100%", "Immagine originale.", recommended = true)
+                v < 100 -> Choice("$v%", below)
+                else -> Choice("$v%", above)
+            }
+        },
+        read = { s -> values.indexOf(read(s)).let { if (it < 0) values.indexOf(100) else it } },
+        write = { s, i -> write(s, values[i]) },
+    )
+
+    val brightness = percent(
+        "Luminosità", "Schiarisce o scurisce tutta l'immagine.",
+        (70..130 step 5).toList(), { it.brightness }, { s, v -> s.brightness = v },
+        below = "Più scura: attenua i bianchi troppo carichi.", above = "Più chiara: aiuta a vedere nelle scene buie.",
+    )
+
+    val contrast = percent(
+        "Contrasto", "Differenza fra zone chiare e scure.",
+        (70..130 step 5).toList(), { it.contrast }, { s, v -> s.contrast = v },
+        below = "Più morbido: bianchi meno bruciati, neri meno chiusi.", above = "Più deciso: immagine più incisiva.",
+    )
+
+    val saturation = percent(
+        "Saturazione", "Intensità dei colori.",
+        (50..150 step 10).toList(), { it.saturation }, { s, v -> s.saturation = v },
+        below = "Colori più tenui.", above = "Colori più vivaci.",
+    )
+
     val fillScreen = Setting(
         Section.PICTURE, "Formato immagine",
         "Come adattare il video allo schermo della TV.",
@@ -141,5 +189,5 @@ object SettingsCatalog {
         write = { s, i -> s.showStats = i == 1 },
     )
 
-    val all = listOf(resolution, codec, bitrate, sharpness, fillScreen, vibration, stats)
+    val all = listOf(resolution, codec, bitrate, sharpness, deband, brightness, contrast, saturation, fillScreen, vibration, stats)
 }

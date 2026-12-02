@@ -38,6 +38,24 @@ class AppSettings(context: Context) {
         get() = prefs.getInt("sharpness", 0).coerceIn(0, 10)
         set(v) = prefs.edit().putInt("sharpness", v.coerceIn(0, 10)).apply()
 
+    /** Deband filter: 0 off, 1 light, 2 strong. */
+    var deband: Int
+        get() = prefs.getInt("deband", 0).coerceIn(0, 2)
+        set(v) = prefs.edit().putInt("deband", v.coerceIn(0, 2)).apply()
+
+    /** Picture adjustments in percent (100 = unchanged). */
+    var brightness: Int
+        get() = prefs.getInt("brightness", 100)
+        set(v) = prefs.edit().putInt("brightness", v).apply()
+
+    var contrast: Int
+        get() = prefs.getInt("contrast", 100)
+        set(v) = prefs.edit().putInt("contrast", v).apply()
+
+    var saturation: Int
+        get() = prefs.getInt("saturation", 100)
+        set(v) = prefs.edit().putInt("saturation", v).apply()
+
     /** true = crop to fill the screen, false = fit the whole frame. */
     var fillScreen: Boolean
         get() = prefs.getBoolean("fillScreen", false)

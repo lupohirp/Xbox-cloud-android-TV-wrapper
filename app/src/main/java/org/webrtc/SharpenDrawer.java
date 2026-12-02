@@ -6,12 +6,12 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Video drawer with FSR 1 RCAS sharpening.
+ * Video drawer with FSR 1 RCAS sharpening, debanding and brightness/contrast/saturation.
  *
  * Two passes, because sampling the decoder's external OES (YUV) texture is expensive on Mali
  * GPUs: pass 1 copies the OES frame once into an RGBA framebuffer texture; pass 2 runs the
  * 5-tap RCAS shader on that regular 2D texture straight to the screen. The surface has the
- * stream size (hardware scaler), so this runs at stream resolution. With strength 0 the
+ * stream size (hardware scaler), so this runs at stream resolution. With every effect off the
  * frame is drawn directly (identical to the default drawer).
  *
  * Java + package {@code org.webrtc} because {@link GlGenericDrawer} is package-private.
@@ -27,26 +27,51 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
      */
     private static final String CAS_FRAGMENT =
         "uniform vec2 texelSize;\n"
-            + "uniform float con;\n" // FSR RCAS sharpness: exp2(-stops), computed on the CPU
+            + "uniform float con;\n"     // FSR RCAS sharpness exp2(-stops) from the CPU; 0 = off
+            + "uniform float dbThr;\n"   // deband threshold (0 = off)
+            + "uniform float dbRange;\n" // deband sample distance in texels
+            + "uniform vec3 adj;\n"      // brightness, contrast, saturation (1 = neutral)
             + "float luma2(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n"
+            // Interleaved gradient noise: cheap per-pixel random in [0,1).
+            + "highp float ign(highp vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }\n"
             + "void main() {\n"
-            + "  vec3 b = sample(tc + vec2(0.0, -texelSize.y)).rgb;\n"
-            + "  vec3 d = sample(tc + vec2(-texelSize.x, 0.0)).rgb;\n"
             + "  vec3 e = sample(tc).rgb;\n"
-            + "  vec3 f = sample(tc + vec2(texelSize.x, 0.0)).rgb;\n"
-            + "  vec3 h = sample(tc + vec2(0.0, texelSize.y)).rgb;\n"
-            + "  float bL = luma2(b); float dL = luma2(d); float eL = luma2(e);\n"
-            + "  float fL = luma2(f); float hL = luma2(h);\n"
-            + "  float mn = min(min(bL, dL), min(fL, hL));\n"
-            + "  float mx = max(max(bL, dL), max(fL, hL));\n"
+            + "  vec3 c = e;\n"
+            + "  if (con > 0.0) {\n"
+            + "    vec3 b = sample(tc + vec2(0.0, -texelSize.y)).rgb;\n"
+            + "    vec3 d = sample(tc + vec2(-texelSize.x, 0.0)).rgb;\n"
+            + "    vec3 f = sample(tc + vec2(texelSize.x, 0.0)).rgb;\n"
+            + "    vec3 h = sample(tc + vec2(0.0, texelSize.y)).rgb;\n"
+            + "    float bL = luma2(b); float dL = luma2(d); float eL = luma2(e);\n"
+            + "    float fL = luma2(f); float hL = luma2(h);\n"
+            + "    float mn = min(min(bL, dL), min(fL, hL));\n"
+            + "    float mx = max(max(bL, dL), max(fL, hL));\n"
             // Noise detection: back off on isolated pixels (compression noise).
-            + "  float nz = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(max(mx, eL) - min(mn, eL), 0.0001), 0.0, 1.0);\n"
-            + "  nz = -0.5 * nz + 1.0;\n"
+            + "    float nz = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(max(mx, eL) - min(mn, eL), 0.0001), 0.0, 1.0);\n"
+            + "    nz = -0.5 * nz + 1.0;\n"
             // Lobe limited so the output stays inside the ring's min/max (luma2 spans 0..2).
-            + "  float hitMin = mn / max(4.0 * mx, 0.0001);\n"
-            + "  float hitMax = (2.0 - mx) / min(4.0 * mn - 8.0, -0.0001);\n"
-            + "  float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
-            + "  vec3 c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
+            + "    float hitMin = mn / max(4.0 * mx, 0.0001);\n"
+            + "    float hitMax = (2.0 - mx) / min(4.0 * mn - 8.0, -0.0001);\n"
+            + "    float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
+            + "    c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
+            + "  }\n"
+            // Deband: 4 taps at a random distance/direction; if they are all within the threshold the
+            // area is a flat gradient, so replace the pixel with their average plus a little dither.
+            + "  if (dbThr > 0.0) {\n"
+            + "    highp float n1 = ign(gl_FragCoord.xy);\n"
+            + "    highp float n2 = ign(gl_FragCoord.yx + vec2(5.3, 11.7));\n"
+            + "    vec2 dir = (vec2(n1, n2) * 2.0 - 1.0) * dbRange * texelSize;\n"
+            + "    vec3 s1 = sample(tc + dir).rgb;\n"
+            + "    vec3 s2 = sample(tc - dir).rgb;\n"
+            + "    vec3 s3 = sample(tc + vec2(-dir.y, dir.x)).rgb;\n"
+            + "    vec3 s4 = sample(tc + vec2(dir.y, -dir.x)).rgb;\n"
+            + "    vec3 dv = max(max(abs(s1 - e), abs(s2 - e)), max(abs(s3 - e), abs(s4 - e)));\n"
+            + "    if (max(dv.r, max(dv.g, dv.b)) < dbThr) c = 0.25 * (s1 + s2 + s3 + s4) + (n1 - 0.5) / 255.0;\n"
+            + "  }\n"
+            // Picture adjustments (CSS-like): brightness multiplies, contrast around mid-grey,
+            // saturation around Rec.709 luma.
+            + "  c = (c * adj.x - 0.5) * adj.y + 0.5;\n"
+            + "  c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, adj.z);\n"
             + "  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
             + "}\n";
 
@@ -71,6 +96,23 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
         return callbacks.strength;
     }
 
+    /** Deband: 0 = off, 1 = light, 2 = strong. */
+    public void setDeband(int level) {
+        callbacks.deband = Math.max(0, Math.min(2, level));
+    }
+
+    /** Brightness, contrast and saturation multipliers (1 = unchanged). */
+    public void setAdjustments(float brightness, float contrast, float saturation) {
+        callbacks.brightness = brightness;
+        callbacks.contrast = contrast;
+        callbacks.saturation = saturation;
+    }
+
+    private boolean active() {
+        return callbacks.strength > 0f || callbacks.deband > 0
+            || callbacks.brightness != 1f || callbacks.contrast != 1f || callbacks.saturation != 1f;
+    }
+
     /** Second pass: RCAS from the RGBA copy to the screen. */
     private void drawEnhanced(int texture, int frameWidth, int frameHeight,
                               int viewportX, int viewportY, int viewportWidth, int viewportHeight) {
@@ -80,7 +122,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
     @Override
     public void drawOes(int oesTextureId, float[] texMatrix, int frameWidth, int frameHeight,
                         int viewportX, int viewportY, int viewportWidth, int viewportHeight) {
-        if (callbacks.strength <= 0f) {
+        if (!active()) {
             plain.drawOes(oesTextureId, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight);
             return;
         }
@@ -92,7 +134,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
     @Override
     public void drawRgb(int textureId, float[] texMatrix, int frameWidth, int frameHeight,
                         int viewportX, int viewportY, int viewportWidth, int viewportHeight) {
-        if (callbacks.strength <= 0f) {
+        if (!active()) {
             plain.drawRgb(textureId, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight);
         } else {
             cas.drawRgb(textureId, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight);
@@ -102,7 +144,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
     @Override
     public void drawYuv(int[] yuvTextures, float[] texMatrix, int frameWidth, int frameHeight,
                         int viewportX, int viewportY, int viewportWidth, int viewportHeight) {
-        if (callbacks.strength <= 0f) {
+        if (!active()) {
             plain.drawYuv(yuvTextures, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight);
             return;
         }
@@ -132,6 +174,10 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
 
     private static final class CasCallbacks implements GlGenericDrawer.ShaderCallbacks {
         volatile float strength = 0f;
+        volatile int deband = 0;
+        volatile float brightness = 1f;
+        volatile float contrast = 1f;
+        volatile float saturation = 1f;
         private final Map<GlShader, int[]> locations = new HashMap<>();
 
         @Override
@@ -139,6 +185,9 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             locations.put(shader, new int[] {
                 shader.getUniformLocation("texelSize"),
                 shader.getUniformLocation("con"),
+                shader.getUniformLocation("dbThr"),
+                shader.getUniformLocation("dbRange"),
+                shader.getUniformLocation("adj"),
             });
         }
 
@@ -148,7 +197,12 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             int[] loc = locations.get(shader);
             if (loc == null) return;
             GLES20.glUniform2f(loc[0], 1f / Math.max(1, frameWidth), 1f / Math.max(1, frameHeight));
-            GLES20.glUniform1f(loc[1], (float) Math.pow(2.0, -(1.0 - strength) * 2.0));
+            float s = strength;
+            GLES20.glUniform1f(loc[1], s > 0f ? (float) Math.pow(2.0, -(1.0 - s) * 2.0) : 0f);
+            int db = deband;
+            GLES20.glUniform1f(loc[2], db == 0 ? 0f : (db == 1 ? 3f : 6f) / 255f);
+            GLES20.glUniform1f(loc[3], db == 2 ? 20f : 12f);
+            GLES20.glUniform3f(loc[4], brightness, contrast, saturation);
         }
     }
 }
