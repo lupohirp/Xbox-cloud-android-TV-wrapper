@@ -385,8 +385,6 @@ private fun SearchScreen(vm: HomeViewModel, onOpen: (GameItem) -> Unit) {
 @Composable
 private fun SettingsScreen(onLogout: () -> Unit) {
     val s = XboxTvApp.instance.settings
-    // Bumped on every change so the rows re-read their values from AppSettings.
-    var tick by remember { mutableIntStateOf(0) }
     val first = remember { FocusRequester() }
 
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 120.dp), contentPadding = PaddingValues(vertical = 40.dp),
@@ -404,7 +402,7 @@ private fun SettingsScreen(onLogout: () -> Unit) {
             settings.forEach { setting ->
                 item {
                     val isFirst = setting === SettingsCatalog.all.first()
-                    SettingRow(setting, s, tick, if (isFirst) Modifier.focusRequester(first) else Modifier) { tick++ }
+                    SettingRow(setting, s, if (isFirst) Modifier.focusRequester(first) else Modifier)
                 }
             }
         }
@@ -448,11 +446,14 @@ private fun SettingSurface(modifier: Modifier = Modifier, onClick: () -> Unit, c
 /** Better-xCloud-style row: title, what it does, note for the current value, ‹ value › on the right. */
 @Composable
 private fun SettingRow(
-    setting: SettingsCatalog.Setting, s: AppSettings, tick: Int, modifier: Modifier, onChanged: () -> Unit,
+    setting: SettingsCatalog.Setting, s: AppSettings, modifier: Modifier,
 ) {
-    // tick is a parameter: when it changes the row recomposes and re-reads the values.
-    val choice = setting.current(s)
-    val index = setting.index(s)
+    // The value lives in SharedPreferences, which Compose cannot observe: mirror it in state.
+    var index by remember(setting) { mutableIntStateOf(setting.index(s)) }
+    fun change(delta: Int, wrap: Boolean) {
+        if (setting.step(s, delta, wrap)) index = setting.index(s)
+    }
+    val choice = setting.choices[index]
     SettingSurface(
         modifier = modifier.onPreviewKeyEvent { e ->
             if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -461,10 +462,10 @@ private fun SettingRow(
                 Key.DirectionRight -> 1
                 else -> return@onPreviewKeyEvent false
             }
-            if (setting.step(s, delta)) onChanged()
+            change(delta, wrap = false)
             true
         },
-        onClick = { if (setting.step(s, 1, wrap = true)) onChanged() },
+        onClick = { change(1, wrap = true) },
     ) {
         Column(Modifier.weight(1f).padding(end = 24.dp)) {
             Text(setting.title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
@@ -474,7 +475,7 @@ private fun SettingRow(
         }
         val dim = Color(0xFF4A5059)
         Text("‹", color = if (index > 0) Color.White else dim, fontSize = 24.sp)
-        Text(setting.valueLabel(s), color = Color(0xFF5DC21E), fontSize = 18.sp, fontWeight = FontWeight.Bold,
+        Text(if (choice.recommended) "${choice.label} ★" else choice.label, color = Color(0xFF5DC21E), fontSize = 18.sp, fontWeight = FontWeight.Bold,
             modifier = Modifier.width(150.dp).padding(horizontal = 8.dp), textAlign = TextAlign.Center)
         Text("›", color = if (index < setting.choices.size - 1) Color.White else dim, fontSize = 24.sp)
     }
