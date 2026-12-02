@@ -55,18 +55,18 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             + "    float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
             + "    c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
             + "  }\n"
-            // Deband: 4 taps at a random distance/direction; if they are all within the threshold the
-            // area is a flat gradient, so replace the pixel with their average plus a little dither.
+            // Deband: 4 diagonal taps at a fixed distance (same offsets for every pixel, so the texture
+            // cache stays effective: random per-pixel offsets cost ~16 ms/frame on the Mali-G52). The
+            // half-texel offset makes each bilinear tap average 4 pixels. In flat areas (all taps within
+            // the threshold) the pixel becomes their average plus a little dither.
             + "  if (dbThr > 0.0) {\n"
-            + "    highp float n1 = ign(gl_FragCoord.xy);\n"
-            + "    highp float n2 = ign(gl_FragCoord.yx + vec2(5.3, 11.7));\n"
-            + "    vec2 dir = (vec2(n1, n2) * 2.0 - 1.0) * dbRange * texelSize;\n"
-            + "    vec3 s1 = sample(tc + dir).rgb;\n"
-            + "    vec3 s2 = sample(tc - dir).rgb;\n"
-            + "    vec3 s3 = sample(tc + vec2(-dir.y, dir.x)).rgb;\n"
-            + "    vec3 s4 = sample(tc + vec2(dir.y, -dir.x)).rgb;\n"
+            + "    vec2 o = (dbRange + 0.5) * texelSize;\n"
+            + "    vec3 s1 = sample(tc + o).rgb;\n"
+            + "    vec3 s2 = sample(tc - o).rgb;\n"
+            + "    vec3 s3 = sample(tc + vec2(o.x, -o.y)).rgb;\n"
+            + "    vec3 s4 = sample(tc + vec2(-o.x, o.y)).rgb;\n"
             + "    vec3 dv = max(max(abs(s1 - e), abs(s2 - e)), max(abs(s3 - e), abs(s4 - e)));\n"
-            + "    if (max(dv.r, max(dv.g, dv.b)) < dbThr) c = 0.25 * (s1 + s2 + s3 + s4) + (n1 - 0.5) / 255.0;\n"
+            + "    if (max(dv.r, max(dv.g, dv.b)) < dbThr) c = 0.25 * (s1 + s2 + s3 + s4) + (ign(gl_FragCoord.xy) - 0.5) / 255.0;\n"
             + "  }\n"
             // Picture adjustments (CSS-like): brightness multiplies, contrast around mid-grey,
             // saturation around Rec.709 luma.
@@ -201,7 +201,7 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             GLES20.glUniform1f(loc[1], s > 0f ? (float) Math.pow(2.0, -(1.0 - s) * 2.0) : 0f);
             int db = deband;
             GLES20.glUniform1f(loc[2], db == 0 ? 0f : (db == 1 ? 3f : 6f) / 255f);
-            GLES20.glUniform1f(loc[3], db == 2 ? 20f : 12f);
+            GLES20.glUniform1f(loc[3], db == 2 ? 6f : 3f);
             GLES20.glUniform3f(loc[4], brightness, contrast, saturation);
         }
     }
