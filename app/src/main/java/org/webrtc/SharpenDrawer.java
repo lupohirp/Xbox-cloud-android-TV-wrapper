@@ -57,18 +57,16 @@ public class SharpenDrawer implements RendererCommon.GlDrawer {
             + "      float lobe = max(-0.1875, min(max(-hitMin, hitMax), 0.0)) * con * nz;\n"
             + "      c = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
             + "    }\n"
-            // Deband, only where the 1-pixel ring is already flat (skies, shadows, fog): 2 more taps
-            // on a diagonal at a fixed distance, the diagonal alternating in a checkerboard so that
-            // neighbouring pixels average both directions. Each tap is half a texel off, so bilinear
-            // filtering averages 4 pixels for free. Detailed areas cost nothing extra.
+            // Deband, only where the 1-pixel ring is already flat (skies, shadows, fog): ONE more tap
+            // at a fixed diagonal distance, its direction rotating over each 2x2 block so neighbouring
+            // pixels cover all four diagonals (every extra tap costs ~2 ms/frame on this Mali-G52).
+            // The half-texel offset makes the bilinear tap average 4 pixels. Detailed areas cost nothing.
             + "    if (dbThr > 0.0 && max(mx, eL) - min(mn, eL) < 2.0 * dbThr) {\n"
-            + "      vec2 o = (dbRange + 0.5) * texelSize;\n"
-            + "      if (fract(0.5 * (floor(gl_FragCoord.x) + floor(gl_FragCoord.y))) > 0.25) o.y = -o.y;\n"
-            + "      vec3 s1 = sample(tc + o).rgb;\n"
-            + "      vec3 s2 = sample(tc - o).rgb;\n"
-            + "      vec3 dv = max(abs(s1 - e), abs(s2 - e));\n"
+            + "      vec2 sgn = mod(floor(gl_FragCoord.xy), 2.0) * 2.0 - 1.0;\n"
+            + "      vec3 s1 = sample(tc + sgn * (dbRange + 0.5) * texelSize).rgb;\n"
+            + "      vec3 dv = abs(s1 - e);\n"
             + "      if (max(dv.r, max(dv.g, dv.b)) < dbThr)\n"
-            + "        c = 0.3 * (s1 + s2) + 0.1 * (b + d + f + h) + (ign(gl_FragCoord.xy) - 0.5) / 255.0;\n"
+            + "        c = 0.5 * s1 + 0.125 * (b + d + f + h) + (ign(gl_FragCoord.xy) - 0.5) / 255.0;\n"
             + "    }\n"
             + "  }\n"
             // Picture adjustments (CSS-like): brightness multiplies, contrast around mid-grey,
